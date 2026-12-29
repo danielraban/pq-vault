@@ -1,0 +1,32 @@
+[package]
+name = "pq-vault"
+description = "Post-quantum SOL vault: funds move only with a Winternitz one-time signature"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+pinocchio = { version = "0.12", features = ["cpi"] }
+pinocchio-system = "0.7"
+pq-vault-interface = { path = "../interface" }
+solana-winternitz = "0.3"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }
+
+[dev-dependencies]
+bincode = "1"
+litesvm = "0.18"
+solana-account = "4"
+pq-vault-core = { path = "../core" }
+solana-address = "2"
+solana-compute-budget-interface = "3"
+solana-instruction = "3.5"
+solana-keypair = "3.1"
+solana-message = "4"
+solana-signer = "3"
+solana-system-interface = { version = "3", features = ["bincode"] }
+solana-transaction = { version = "4", features = ["serde"] }

@@ -1,0 +1,12 @@
+target/
+.keys/
+node_modules/
+.next/
+*.seed
+.env*.local
+.vercel
+.omc/
+.playwright-mcp/
+web/next-env.d.ts
+*.tsbuildinfo
+web/out/

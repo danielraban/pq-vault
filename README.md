@@ -1,0 +1,50 @@
+# Quantum Vault
+
+A post-quantum SOL vault on Solana. Funds move only with a hash-based
+Winternitz one-time signature ([`solana-winternitz`](https://crates.io/crates/solana-winternitz) 0.3,
+DKKW25 target-sum WOTS over Keccak-256), verified on-chain.
+
+- **Fast:** split 35,523 CU, close 35,417 CU, open 1,395 CU (devnet, measured). 10 KB Pinocchio program.
+- **Scales:** one account per vault, no shared state, so Sealevel runs spends in parallel. Static web app, no backend.
+- **Usable:** one seed derives every key; clients refuse to let a key sign twice and find vaults from the seed alone.
+
+Devnet program: `4ukQLsjHRwpygSiYqSoHobE9rTC9kokimZV1Wt2ANk5s` · App: https://vault.daniel.london
+
+**Unaudited. Devnet only.** Read [docs/WRITEUP.md](docs/WRITEUP.md) for the design, measurements,
+security limits and the mainnet checklist.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `program/` | On-chain program (Pinocchio) and LiteSVM tests |
+| `interface/` | Instruction tags, PDA seeds, signed digests, shared by program and clients |
+| `core/` | Key derivation, signing, instruction data; native and WASM |
+| `cli/` | `pq-vault` command line client |
+| `web/` | Next.js static app for vault.daniel.london |
+
+## Build and test
+
+```sh
+cargo build-sbf --manifest-path program/Cargo.toml
+cargo test
+cd web && npm ci && npm test && npm run build
+```
+
+Rebuild the browser signer after changing `core/` or `interface/`: `cd web && npm run wasm`
+(needs `wasm32-unknown-unknown` and `wasm-bindgen-cli` 0.2.131).
+
+## CLI
+
+```sh
+cargo build --release -p pq-vault-cli
+export PQ_VAULT_PAYER=path/to/devnet-keypair.json
+./target/release/pq-vault keygen
+./target/release/pq-vault open 0 0.1
+./target/release/pq-vault split 0 0.02 <ADDRESS>
+./target/release/pq-vault status
+```
+
+## License
+
+MIT

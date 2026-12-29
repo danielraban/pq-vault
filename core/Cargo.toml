@@ -1,0 +1,21 @@
+[package]
+name = "pq-vault-core"
+description = "Client-side key derivation, digests, signing and instruction data for pq-vault (native and WASM)"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+pq-vault-interface = { path = "../interface" }
+solana-winternitz = { version = "0.3", features = ["sign"] }
+solana-address = { version = "2", features = ["curve25519", "decode"] }
+sha3 = { version = "0.10", default-features = false }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+# solana-winternitz's `sign` feature pulls getrandom; we never call it, but
+# it must link in the browser.
+getrandom = { version = "0.3", features = ["wasm_js"] }

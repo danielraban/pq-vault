@@ -1,0 +1,312 @@
+# Quantum Vault: post-quantum SOL custody on Solana
+
+This document explains what Quantum Vault is, why it exists, how it works, how fast it is, where its limits are, and every step taken to build and deploy it. Every number here was measured during the build; where something was not measured, it says so.
+
+**Status:** live on Solana devnet. Unaudited. Do not deposit real funds.
+
+| | |
+|---|---|
+| Program ID (devnet) | `4ukQLsjHRwpygSiYqSoHobE9rTC9kokimZV1Wt2ANk5s` |
+| App | https://vault.daniel.london |
+| Source | https://github.com/danielraban/pq-vault (MIT) |
+| Signature scheme | `solana-winternitz` 0.3.0: DKKW25 target-sum Winternitz over Keccak-256 |
+| Spend cost | 35,523 CU (split), 35,417 CU (close), 0.000005 SOL fee |
+| Program size | 10,448 bytes |
+
+---
+
+## 1. The threat
+
+Every normal Solana account is an Ed25519 public key. Ed25519 security rests on the elliptic-curve discrete logarithm problem. Shor's algorithm, run on a large fault-tolerant quantum computer, solves that problem in polynomial time. Such a machine could derive the private key of any address from the address itself, because on Solana **the address is the public key**. Bitcoin and Ethereum addresses are hashes of keys that are revealed only when spending, but Solana addresses expose the key from the start, so every funded Solana account is exposed the day that machine exists.
+
+Nobody knows when that day is, and estimates vary widely. The risk matters today for funds that must stay safe for a long time (cold storage, treasuries, inheritance): an attacker only needs to be early once.
+
+Hash functions are different. The best known generic quantum attack on a hash is Grover's search, which gives only a square-root speedup. Signatures built only from hash functions are the most conservative post-quantum option: their security reduces to properties of the hash, with no number-theory assumption that a new algorithm could break.
+
+Solana's runtime cannot be changed from a user program. Transactions are still signed with Ed25519. What a program *can* do is hold funds in accounts that only it controls, and release them only when a hash-based signature checks out. That is this project.
+
+## 2. How Winternitz one-time signatures work
+
+A Winternitz one-time signature (WOTS) key is a set of secret random strings. The public key is what you get by hashing each string many times in a chain.
+
+- **Key generation.** Pick 36 random secrets. Hash each one 15 times (16 positions, w = 4 bits). The 36 chain ends are hashed together into one value, the public "leaf".
+- **Signing.** Hash the message into 36 four-bit digits. For digit *d* in chain *i*, publish secret *i* hashed *d* times.
+- **Verifying.** For each chain, hash the published value the remaining *15 − d* times. If every chain ends at the public key, the signature is valid.
+
+A forger who wants to sign a different message would need some chain at a *lower* position than the one published, which means inverting the hash. Classic WOTS adds checksum chains to make that impossible. The scheme used here, from Drake, Khovratovich, Kudinov and Wagner (DKKW25, ePrint 2025/055), replaces the checksum with a **target sum**: the signer tries random salts until the 36 digits add up to exactly 297. Two different digit vectors with the same sum cannot both be "higher or equal" in every position, so one signature never lets you compute another. The verifier does a fixed 243 chain steps.
+
+**One-time is the hard rule.** Each signature reveals part of the chains. Two signatures over different messages from the same key reveal enough to forge a third. Everything in the vault design and the clients exists to make sure a key signs exactly one message.
+
+### Parameters (from `solana-winternitz` 0.3.0)
+
+| Item | Value | Why |
+|---|---|---|
+| Chains | 36 four-bit digits | 144 bits of message encoding |
+| Chain element | 23 bytes (184 bits) | ≥ 183 bits needed by DKKW25 eq. 15 |
+| Salt | 21 bytes | ≥ 168 bits, eq. 14 |
+| Public parameter P | 18 bytes | ≥ 142 bits, eq. 16; separates keys |
+| Public key | 41 bytes (leaf 23 + P 18) | |
+| Signature | 849 bytes (salt 21 + 36 × 23) | fits in one transaction |
+| Hash | Keccak-256, truncated | native `sol_keccak256` syscall |
+
+Every hash call carries a domain tweak (role, leaf, chain, position), so chain steps, leaf hashes and message hashes can never collide with each other. Keccak's sponge construction has no length-extension property, which makes truncation straightforward.
+
+### Why not the older vault
+
+An earlier open-source "Winternitz vault" for Solana exists (`solana-winternitz-vault`, January 2025). It depends on `solana-winternitz` 0.1.x: plain 224-bit Keccak WOTS **without a checksum**. The 0.3.0 crate's own README says 0.1.x "must not be used". So this project does not fork that vault. It writes a new program on the 0.3.0 scheme, and the instruction layout differs to suit it.
+
+## 3. Vault design
+
+### Accounts
+
+A vault is a program-derived address (PDA) owned by the vault program:
+
+```
+seeds = ["vault", leaf (23 bytes), parameter (18 bytes)]
+data  = the 41-byte verifying key
+```
+
+The address follows from the key alone, so clients never need to store addresses. The data holds the key, so a spend needs no PDA derivation: the program only checks that the account is owned by itself and is 41 bytes long. Only this program can write that data, so the stored key is authentic.
+
+### Instructions
+
+| Tag | Data after the tag | Accounts | Effect |
+|---|---|---|---|
+| 0 `open` | bump (1) ‖ key (41) | payer (signer, writable), vault (writable), system program | Creates the vault PDA, rent-exempt, and stores the key |
+| 1 `split` | amount u64 LE (8) ‖ signature (849) | vault, recipient, refund vault (all writable) | Sends `amount` to recipient, the rest to the refund vault, closes the vault |
+| 2 `close` | signature (849) | vault, recipient (writable) | Sends everything to recipient, closes the vault |
+
+Deposits are plain System Program transfers to the vault address. The app puts `open` and the deposit in one transaction.
+
+### What the signature signs
+
+The program computes the signed digest on-chain from the accounts it was given:
+
+```
+split: keccak256("pq-vault/v1" ‖ program_id ‖ vault ‖ 0x01 ‖ amount_le ‖ recipient ‖ refund)
+close: keccak256("pq-vault/v1" ‖ program_id ‖ vault ‖ 0x02 ‖ recipient)
+```
+
+The signature is therefore bound to one program, one vault, one amount and one destination. Someone who copies a pending transaction from the mempool cannot redirect the funds, change the amount, or replay it against another vault or deployment. Tests cover each of these (section 8).
+
+### Why every spend empties the vault
+
+A key may sign once. So a spend always empties the vault: `split` moves the remainder to a **fresh** vault with a new key, and `close` sends everything out. The program enforces that the refund account is itself a vault (owned by the program, 41 bytes of key). Otherwise a typo could send the change to an address no instruction can ever move again.
+
+### Opening is grief-proof
+
+`open` uses the System Program's `CreateAccountAllowPrefund`. If someone sends one lamport to a vault address before it opens, the account still opens; with plain `CreateAccount` that would block the vault forever. The program never derives the PDA itself: `invoke_signed` with the seeds makes the runtime check the address.
+
+### Other checks
+
+- Vault must be owned by the program with 41-byte data, else error 1 `NotVault`. This also covers replays after a vault closes.
+- Recipient or refund equal to the vault: error 4 `SameAccount`.
+- Amount greater than the vault balance: error 3 `InsufficientFunds`.
+- Exact instruction lengths, else `InvalidInstructionData`.
+- Bad signature: error 0 `BadSignature`.
+
+## 4. Speed
+
+The program is written with **Pinocchio** 0.12: zero-copy account access, `no_std`, no allocator (`no_allocator!`), no Borsh, no logging. Lamports move by direct writes to accounts the program owns, with no CPI. The only CPI is the one-time account creation in `open`. The release profile uses `lto = "fat"`, `codegen-units = 1` and `opt-level = 3`. The program crate is `cdylib`-only, because adding `lib` turns off LTO. Shared constants and digest code live in a separate `interface` crate instead.
+
+### Measured compute units
+
+| Instruction | LiteSVM | Devnet (program only) | Devnet (whole tx) |
+|---|---:|---:|---:|
+| `open` | n/a | 1,395 | 1,845 (with deposit and budget) |
+| open + deposit tx | 1,545 | n/a | n/a |
+| `split` | 35,529 | 35,523 | 35,823 |
+| `close` | 35,417 | 35,417 | 35,717 |
+
+Winternitz verification alone is about 34,800 CU (the crate's benchmark), so the vault logic costs about 700 CU. For scale: Solana's per-transaction limit is 1,400,000 CU, so a spend uses 2.5% of it.
+
+Clients set the CU limit to 40,000 for spends and 6,000 for opens, just above measured use. A tight limit lowers the priority fee paid (priority fees are charged per requested CU) and makes the transaction easier for the scheduler to fit into a block.
+
+### Transaction size
+
+Solana transactions are capped at 1,232 bytes. A `split` with both compute-budget instructions is **1,179 bytes** (measured in tests), which leaves 53 bytes spare. That is why `split` does not also open the refund vault in the same transaction: clients send a small `open` first, then the spend.
+
+### Binary and client sizes
+
+- Program: 10,448 bytes on-chain. Rent for the program data account is 0.0274 SOL.
+- WASM signer: 82,846 bytes raw, 32,176 bytes gzipped, content-hashed so the CDN caches it forever.
+- Web app: fully static export (no server). The largest JS chunk is 72 KB gzipped (the framework).
+
+### Not measured
+
+An Anchor version was not built, so no Anchor comparison is claimed. Browser signing time was not timed. Lighthouse scores are recorded after the Vercel deploy.
+
+## 5. Scale
+
+- **No shared state.** Each vault is its own account. Solana's Sealevel runtime runs transactions that touch disjoint accounts in parallel. Two users' vault spends never contend, and no global counter or config account serialises them. Throughput is bounded by the network, not by this program.
+- **Stateless clients.** Vault discovery needs only the seed and an RPC node (section 6), so the app keeps no database and runs no backend. The web app is static files on a CDN.
+- **RPC and fees.** The RPC URL is configuration (`PQ_VAULT_RPC`, `NEXT_PUBLIC_RPC`). Production should use a paid RPC. Priority fees are the median of `getRecentPrioritizationFees` over the accounts the transaction writes.
+- **Cost per vault.** Rent for a 41-byte account is about 0.00118 SOL and comes back when the vault closes. Fees are the base 0.000005 SOL per signature plus any priority fee.
+
+## 6. Key management
+
+Real users cannot manage one random key per vault. So every key comes from **one 32-byte seed**:
+
+```
+key i   = SecretKey::generate(keccak-stream("pq-vault/key"  ‖ seed ‖ i))
+salt i  = keccak-stream("pq-vault/salt" ‖ seed ‖ i ‖ digest)
+```
+
+`keccak-stream` is Keccak-256 in counter mode, used as the CSPRNG callback the crate asks for. Deriving the salt from the seed and digest makes signing **deterministic**: signing the same digest twice gives byte-identical signatures. A retried transaction is therefore always safe, and retries need no extra state. This is the same idea as XMSS's PRF-derived randomness and RFC 6979's deterministic nonces. It is this project's design, not part of the crate, and it falls inside the unaudited scope.
+
+### Never sign twice
+
+Two layers stop a key from signing two *different* messages:
+
+1. **Ledger.** Before signing, the client records the one message an index may sign (CLI: `~/.pq-vault/ledger`, fsynced; web: `localStorage`). A different message for a used index is refused. The same message is allowed as a safe retry.
+2. **Chain history.** An account that was closed looks the same as one never opened. The difference is history, from `getSignaturesForAddress`. An index counts as **fresh** only if its vault address has never appeared in a transaction and the ledger has no entry for it. Clients put new vaults and change only at fresh indices. If the RPC call fails, the index counts as used. This also works after restoring a seed on a new device with no ledger.
+
+This rule caught a real bug during the build. The first CLI sent change to index `i+1`. If key `i+1` had been spent before, that would reopen a key whose signature is public. The fix is the freshness check, and devnet shows it working: `open 0` after vault 0 was spent prints "key 0 was used before and must never hold funds again; use 2".
+
+### Storage
+
+- **CLI:** the seed is 64 hex characters in `~/.pq-vault/seed`, created with mode 0600 and never overwritten.
+- **Web:** the seed is encrypted with a passphrase (PBKDF2-SHA256, 600,000 iterations, then AES-256-GCM) in `localStorage`. The page shows the hex backup once, when the seed is created. Locking the app drops the seed from memory.
+- **Fee payer:** a normal wallet (Phantom, Solflare, Backpack, through Wallet Standard) signs only as fee payer. It never controls vault funds. A quantum attacker who takes it can steal fee SOL and nothing more.
+
+## 7. Security model and limits
+
+What the design protects against:
+
+- Theft by anyone who can break Ed25519, including a quantum attacker: vault funds move only on a valid WOTS signature.
+- Mempool front-running and redirection: the digest binds amount and destinations.
+- Replay across vaults, programs or after a spend.
+- Griefing a vault address before it opens.
+
+What it does **not** protect against, stated plainly:
+
+1. **The upgrade authority.** While the program is upgradeable, its upgrade authority is an Ed25519 key (`4TkPhByjfmZG8jfg3cRDJgcM5biKBACpZqxVwrzaRcRc` on devnet). Whoever holds it, or breaks it, can replace the program and drain every vault. Before any mainnet funds, the program **must** be made immutable: `solana program set-upgrade-authority <ID> --final`. That is on the mainnet checklist (section 10).
+2. **No audit.** Neither `solana-winternitz` 0.3.0 (its README says "Unaudited") nor this program has had a third-party audit.
+3. **Seed theft.** Anyone with the seed controls every vault. A browser is a weaker place to keep it than an offline machine; a hardware signer would be the real-product answer.
+4. **Fee payer availability.** Spending needs some Ed25519 account to pay fees. If Ed25519 falls entirely, fee payment needs another path. That is a Solana protocol question that no user program can solve.
+5. **Parameter security.** The security level comes from the crate's DKKW25 parameter choices (table in section 2). This project did not analyse those parameters independently.
+6. **Sends to old addresses.** Someone can still send SOL to a closed vault's address with a plain transfer. Those lamports land in a system account that no instruction can move. Clients never show old addresses as deposit targets.
+
+## 8. Tests
+
+`cargo test -p pq-vault` runs four LiteSVM tests against the real compiled `.so`:
+
+| Test | Checks |
+|---|---|
+| `open_split_close` | Open with 2 SOL, split 0.5 SOL out, remainder lands in the next vault, old vault closed, replay rejected (`NotVault`), close the rest. Exact lamport accounting. CU ceilings: open ≤ 6,000, spend ≤ 40,000 |
+| `rejects_tampering` | Amount changed, recipient swapped, one signature byte flipped, signature from another key, refund to a plain address, overdraw, paying the vault to itself. Each gives the exact error code, and the vault stays intact and spendable afterwards |
+| `prefunded_address_still_opens` | A 1-lamport griefing deposit does not block `open` |
+| `spend_tx_fits_with_priority_fee` | A split with both compute-budget instructions is ≤ 1,232 bytes (1,179) |
+
+Also run:
+
+- `cargo test -p pq-vault-core` covers deterministic keys, deterministic signatures, verification, rejection of a wrong digest, and a fixed vector.
+- `npm test` in `web/` loads the WASM build in Node and checks it produces the **same bytes** as native Rust for the shared vector `web/lib/vector.txt` (vault address, bump and the full 858-byte split instruction).
+
+## 9. Build log
+
+Everything below was run on macOS (Apple Silicon) on 29 December 2026.
+
+### Toolchain
+
+```sh
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal   # rustc 1.101.0
+sh -c "$(curl -sSfL https://release.anza.xyz/stable/install)"                           # solana-cli 4.4.2 (Agave)
+cargo build-sbf --install-only                                                           # platform-tools v1.57
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.131 --locked
+```
+
+### Research
+
+- Read `solana-winternitz` 0.3.0 from crates.io (published 14 Nov 2026 by the original author, repo `blueshift-gg/solana-winternitz`, MIT): API, parameters and syscall binding.
+- Read the 2025 `solana-winternitz-vault` and rejected it as a base (section 2).
+- Read the Pinocchio 0.12, `pinocchio-system` 0.7.1 and LiteSVM 0.18.6 sources for the APIs used.
+
+### Workspace
+
+```
+interface/  tags, seeds, error codes, digests (no_std; shared)
+program/    the on-chain program (Pinocchio, cdylib)
+core/       key derivation, signing, instruction data (native + WASM)
+cli/        pq-vault command line client
+web/        Next.js 16 static app
+docs/       this writeup
+```
+
+### Build and test
+
+```sh
+cargo build-sbf --manifest-path program/Cargo.toml    # 10,448-byte pq_vault.so
+cargo test -p pq-vault -p pq-vault-core -- --nocapture
+cd web && npm run wasm && npm test && npm run build
+```
+
+### Devnet deploy
+
+A dedicated deployer key was created in `.keys/` (gitignored), so the machine's global Solana config, which points at mainnet, was not touched. Every command passes `-u devnet` explicitly.
+
+```sh
+solana-keygen new -o .keys/devnet-deployer.json            # 4TkPhByjfmZG8jfg3cRDJgcM5biKBACpZqxVwrzaRcRc
+solana program deploy target/deploy/pq_vault.so \
+  --program-id .keys/program-keypair.json -u devnet -k .keys/devnet-deployer.json
+```
+
+Deploy transaction: `32KTg7qDBsKJYhQfbCND7sFG7aDDhrd6fHk8nArZTeJJa1cAe77vPB423vnJ6S8ndaL3NMtzCppAbEHVjCenA5Fz`
+
+### End-to-end on devnet (CLI)
+
+| Step | Transaction |
+|---|---|
+| open vault 0 with 0.3 SOL | `54TAkGrzkTQgfrACMdaHhSDdJ9vqcmdV3Q9axBeXRxsbrjyghwsfTv4r2DNmJ8SkXMwNorP32RLV6EcstXzriYCK` |
+| open vault 1 (refund) | `4XhJBuFDQhhgNxeSagSqZoAxZZWEikiM1HcnviKQQvNzGGUvnPTkpctNgtAbWMDNoL4MWtv3pBc7R1pQHL5S62Kr` |
+| split 0.1 SOL to a fresh address | `3NDk91KNwGoJE7k3NcKXUfgowsqjyQcTo5zo83HhqhEL8Zvi1k1Nr3bf1rz7H2MoE3BobaL5qDJNJ2hahiZAdSPS` |
+| close vault 1 | `h1TqBNeaHeg1sR4N2yFRF8rVyEW6prjQMgrJHLEpDb594TPJfLfWyFHWY8LzDVHZTH8r6cWntEB5mF3TWS6VHvo` |
+| reopen spent key 0 | refused by the client before any transaction |
+| open vault 2 with 0.05 SOL | `4HRZojhqSGhtkfT1Mbviz8PhejtRfdjXroD19T3shMNNuHW6HF3SazGaqKjQEQKC4xHMcVxA8mx8NbyZwBK28gMV` |
+| open vault 3 (refund), split 0.01 SOL | `65xmiTto1YNHi4tsJDPXAVpJh7VyzhEBefm8rUZ3HM4gwkBnhboT8UAqXAdRtgVzQxR5L6Q1Tus5NxcJCpxbXxuG`, `5SyZJFU1R8QECbcqoFQthgqo7nZba34Aj9noGjrcgMofSnhxsyyjcbJ242qdrDuSTdrUKKpWtoZGAYb11wiymsC4` |
+
+Balances matched after each step: the recipient received exactly 0.1 SOL, and vault 1 held 0.2 SOL plus two rents (0.200870350 SOL).
+
+### Web app
+
+- Next.js 16.3.5 (same major as daniel.london) with `output: "export"`, React 19.2, `@solana/kit` 8, and Wallet Standard (`@wallet-standard/app`). No wallet-adapter UI kit.
+- The WASM file is imported next to its JS, so the bundler emits it with a content hash for immutable caching.
+- Security headers in `web/vercel.json`: a Content Security Policy that allows scripts only from self (`'unsafe-inline'` is needed for the static export's inline bootstrap, plus `'wasm-unsafe-eval'`) and network calls only to Solana RPC; `frame-ancestors 'none'`; HSTS; `no-referrer`.
+- A browser test restored the CLI's devnet seed. The app found vault 3 with 0.04087035 SOL and next fresh index 4, using only the seed and chain history, which matches the CLI.
+
+## 10. Mainnet checklist
+
+Do not skip or reorder these:
+
+1. Independent audit of `program/`, `interface/` and `core/`, including the deterministic derivation in section 6.
+2. Fresh program keypair, kept offline. Deploy with a hardware-wallet upgrade authority.
+3. Run the full devnet test plan against the exact mainnet binary (verifiable build with `solana-verify`).
+4. `solana program set-upgrade-authority <ID> --final`, then check that `solana program show <ID>` shows no authority.
+5. Set `NEXT_PUBLIC_CLUSTER=mainnet-beta`, `NEXT_PUBLIC_PROGRAM`, a paid `NEXT_PUBLIC_RPC`, and add that RPC host to the CSP `connect-src`.
+6. Test with a small amount first.
+
+## 11. Run it yourself
+
+```sh
+git clone https://github.com/danielraban/pq-vault && cd pq-vault
+cargo build-sbf --manifest-path program/Cargo.toml
+cargo test
+cargo build --release -p pq-vault-cli
+
+export PQ_VAULT_PAYER=~/.config/solana/id.json     # any funded devnet keypair
+./target/release/pq-vault keygen
+./target/release/pq-vault open 0 0.1
+./target/release/pq-vault status
+./target/release/pq-vault split 0 0.02 <ADDRESS>
+./target/release/pq-vault close 1 <ADDRESS>
+
+cd web && npm ci && npm run dev                     # http://localhost:3000
+```
+
+## References
+
+- Drake, Khovratovich, Kudinov, Wagner. *Hash-Based Multi-Signatures for Post-Quantum Ethereum* (DKKW25). IACR ePrint 2025/055.
+- `solana-winternitz` 0.3.0: https://crates.io/crates/solana-winternitz
+- Pinocchio: https://crates.io/crates/pinocchio
+- LiteSVM: https://crates.io/crates/litesvm
