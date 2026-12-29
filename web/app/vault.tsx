@@ -233,18 +233,18 @@ function Setup({ onDone }: { onDone: (seed: Uint8Array) => void }) {
             <Copy text={hex} label="Copy seed" />
           </div>
           <label className="check">
-            <input type="checkbox" checked={saved} onChange={(e) => setSaved(e.target.checked)} /> I saved my seed somewhere safe
+            <input name="saved" type="checkbox" checked={saved} onChange={(e) => setSaved(e.target.checked)} /> I saved my seed somewhere safe
           </label>
         </>
       ) : (
         <label>
           <span className="eyebrow">Seed backup · 64 hex characters</span>
-          <input className="mono" value={backup} onChange={(e) => setBackup(e.target.value)} autoComplete="off" spellCheck={false} />
+          <input name="seed-backup" className="mono" value={backup} onChange={(e) => setBackup(e.target.value)} autoComplete="off" spellCheck={false} />
         </label>
       )}
       <label>
         <span className="eyebrow">{mode === "new" ? "Step 2 · " : ""}Passphrase for this device</span>
-        <input type="password" value={pass} onChange={(e) => setPass(e.target.value)} autoComplete="new-password" placeholder="10+ characters" />
+        <input name="new-passphrase" type="password" value={pass} onChange={(e) => setPass(e.target.value)} autoComplete="new-password" placeholder="10+ characters" />
       </label>
       {error && <p className="err small">{error}</p>}
       <button className="btn primary wide" disabled={mode === "new" && !saved}>
@@ -275,7 +275,7 @@ function Unlock({ onDone, onReset }: { onDone: (seed: Uint8Array) => void; onRes
       </div>
       <label>
         <span className="eyebrow">Passphrase</span>
-        <input type="password" value={pass} onChange={(e) => setPass(e.target.value)} autoComplete="current-password" />
+        <input name="passphrase" type="password" value={pass} onChange={(e) => setPass(e.target.value)} autoComplete="current-password" />
       </label>
       {error && <p className="err small">{error}</p>}
       <button className="btn primary wide">Unlock</button>
@@ -365,7 +365,7 @@ function OpenCard({ index, busy, connected, onOpen }: { index: number; busy: boo
       <label>
         <span className="sr">SOL to deposit</span>
         <div className="amount">
-          <input value={sol} onChange={(e) => setSol(e.target.value)} inputMode="decimal" aria-label="SOL to deposit" />
+          <input name="deposit" value={sol} onChange={(e) => setSol(e.target.value)} inputMode="decimal" aria-label="SOL to deposit" />
           <span className="mono">SOL</span>
         </div>
       </label>
@@ -418,11 +418,12 @@ function VaultCard({ vault, fresh, payer, busy, onSpend }: { vault: chain.Vault;
           </div>
           {mode === "send" && (
             <div className="amount">
-              <input placeholder="0.00" value={amount} onChange={(e) => setAmount(e.target.value)} inputMode="decimal" aria-label="SOL to send" />
+              <input name="amount" placeholder="0.00" value={amount} onChange={(e) => setAmount(e.target.value)} inputMode="decimal" aria-label="SOL to send" />
               <span className="mono">SOL</span>
             </div>
           )}
           <input
+            name="recipient"
             className="mono"
             placeholder={payer ? "To: your wallet (or paste an address)" : "Recipient address"}
             value={to}
