@@ -106,6 +106,11 @@ export default function Home() {
               </article>
             ))}
           </div>
+          <p className="next-link">
+            <a href="/roadmap" className="btn">
+              What&apos;s next → Roadmap
+            </a>
+          </p>
         </div>
       </section>
     </>

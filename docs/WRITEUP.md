@@ -369,6 +369,8 @@ Do not skip or reorder these:
 5. Set `NEXT_PUBLIC_CLUSTER=mainnet`, `NEXT_PUBLIC_PROGRAM`, a paid `NEXT_PUBLIC_RPC`, and add that RPC host to the CSP `connect-src` in `web/vercel.json`. Set `PQ_VAULT_PROGRAM` and `PQ_VAULT_RPC` for the CLI, and update `PROGRAM_ID` in `core/src/lib.rs`.
 6. Test with a small amount first.
 
+What comes before and after this checklist (wallet end-to-end tests, the audit, XMSS keys, token vaults, an SDK) is on the public roadmap at https://vault.daniel.london/roadmap.
+
 ## 11. Run it yourself
 
 ```sh

@@ -984,6 +984,81 @@ input:focus {
   }
 }
 
+/* Roadmap */
+.roadmap-sec {
+  padding: 56px 0 96px;
+  background: radial-gradient(700px 320px at 85% 0%, color-mix(in srgb, var(--violet) 14%, transparent), transparent 70%);
+}
+.roadmap-title {
+  font-size: clamp(32px, 5.5vw, 60px);
+  max-width: 16ch;
+  margin: 10px 0 0;
+}
+.roadmap {
+  display: grid;
+  gap: 16px;
+}
+.phase h2 {
+  font-size: 24px;
+  margin: 8px 0 18px;
+}
+.phase ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.phase .item {
+  display: grid;
+  grid-template-columns: 24px 1fr;
+  gap: 10px;
+  padding: 14px 0;
+  border-top: 1px solid var(--line);
+}
+.phase .item p {
+  margin: 4px 0 0;
+}
+.item-head {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+.mark {
+  color: var(--muted);
+  font-size: 15px;
+  line-height: 1.5;
+}
+.item.done .mark {
+  color: var(--ok);
+}
+.item.progress .mark {
+  color: var(--accent);
+}
+.pill.done {
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 40%, var(--line));
+}
+.pill.progress {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+}
+.phase-next {
+  box-shadow: var(--glow);
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--line));
+}
+.next-link {
+  margin-top: 24px;
+}
+@media (min-width: 1024px) {
+  .roadmap-sec {
+    padding: 80px 0 120px;
+  }
+  .roadmap {
+    grid-template-columns: repeat(3, 1fr);
+    align-items: start;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

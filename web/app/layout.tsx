@@ -24,6 +24,7 @@ export const viewport: Viewport = { themeColor: "#0a0a0a", width: "device-width"
 const links = [
   { href: "/#how", label: "How it works" },
   { href: "/writeup", label: "Writeup" },
+  { href: "/roadmap", label: "Roadmap" },
   { href: "https://github.com/danielraban/pq-vault", label: "Source" },
   { href: "https://daniel.london", label: "daniel.london" },
 ];
@@ -79,6 +80,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
             </div>
             <div className="foot-links">
               <a href="/writeup">Writeup</a>
+              <a href="/roadmap">Roadmap</a>
               <a href="https://github.com/danielraban/pq-vault">GitHub</a>
               <a href="https://daniel.london">daniel.london</a>
             </div>
