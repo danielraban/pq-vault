@@ -15,8 +15,11 @@ function spawn() {
 
 export default function Attack() {
   const [wasmReady, setWasmReady] = useState(false);
+  const [loadError, setLoadError] = useState("");
   useEffect(() => {
-    init().then(() => setWasmReady(true));
+    init()
+      .then(() => setWasmReady(true))
+      .catch((e) => setLoadError(`Could not load the attack engine: ${(e as Error).message}`));
   }, []);
 
   return (
@@ -32,6 +35,7 @@ export default function Attack() {
             on-chain program uses. Nothing is faked.
           </p>
         </div>
+        {loadError && <p className="err card">{loadError}</p>}
         <div className="attack-grid">
           <Forgery ready={wasmReady} />
           <BruteForce ready={wasmReady} />
@@ -48,11 +52,24 @@ function Forgery({ ready }: { ready: boolean }) {
   const [reuses, setReuses] = useState(4);
   const [state, setState] = useState<ForgeState | null>(null);
   const [running, setRunning] = useState(false);
+  const [error, setError] = useState("");
   const worker = useRef<Worker | null>(null);
   useEffect(() => () => worker.current?.terminate(), []);
 
+  const stop = () => {
+    worker.current?.terminate();
+    worker.current = null;
+    setRunning(false);
+  };
+
   const run = () => {
-    const blob = gen_victim(reuses);
+    let blob: Uint8Array;
+    try {
+      blob = gen_victim(reuses);
+    } catch (e) {
+      setError((e as Error).message);
+      return;
+    }
     const vk = blob.slice(0, PUBKEY);
     const target = blob.slice(PUBKEY, PUBKEY + DIGEST);
     const entry = DIGEST + SIG;
@@ -63,6 +80,7 @@ function Forgery({ ready }: { ready: boolean }) {
       digests.set(blob.subarray(base, base + DIGEST), i * DIGEST);
       sigs.set(blob.subarray(base + DIGEST, base + entry), i * SIG);
     }
+    setError("");
     setState({ tried: 0, ms: 0, done: false });
     setRunning(true);
     worker.current?.terminate();
@@ -71,6 +89,10 @@ function Forgery({ ready }: { ready: boolean }) {
     w.onmessage = (e) => {
       setState(e.data);
       if (e.data.done) setRunning(false);
+    };
+    w.onerror = () => {
+      setError("The worker failed. Reload the page and try again.");
+      stop();
     };
     w.postMessage({ kind: "forge", vk, sigs, digests, target });
   };
@@ -89,15 +111,23 @@ function Forgery({ ready }: { ready: boolean }) {
         <span className="eyebrow">Times the key was reused: {reuses}</span>
         <input type="range" min={2} max={5} value={reuses} onChange={(e) => setReuses(Number(e.target.value))} disabled={running} />
       </label>
+      {reuses === 3 && !running && (
+        <p className="warn small">At 3 reuses the search is unpredictable: usually seconds, sometimes several minutes. You can stop it.</p>
+      )}
       {reuses === 2 ? (
         <p className="warn small">
           Two signatures ≈ 3 × 10¹³ hashes — GPU-hours, not a browser demo. A real attacker can do it. Drag to 3 or more to run it live.
         </p>
+      ) : running ? (
+        <button className="btn wide" onClick={stop}>
+          Stop
+        </button>
       ) : (
-        <button className="btn primary wide" onClick={run} disabled={!ready || running}>
-          {running ? "Forging…" : `Reveal ${reuses} signatures and forge`}
+        <button className="btn primary wide" onClick={run} disabled={!ready}>
+          {`Reveal ${reuses} signatures and forge`}
         </button>
       )}
+      {error && <p className="err small">{error}</p>}
       {state && (
         <div className="readout mono">
           <div className="row between">
@@ -133,10 +163,18 @@ function BruteForce({ ready }: { ready: boolean }) {
   const [bits, setBits] = useState(24);
   const [state, setState] = useState<BruteState | null>(null);
   const [running, setRunning] = useState(false);
+  const [error, setError] = useState("");
   const worker = useRef<Worker | null>(null);
   useEffect(() => () => worker.current?.terminate(), []);
 
+  const stop = () => {
+    worker.current?.terminate();
+    worker.current = null;
+    setRunning(false);
+  };
+
   const run = () => {
+    setError("");
     setState({ tried: 0, ms: 0, done: false });
     setRunning(true);
     worker.current?.terminate();
@@ -145,6 +183,10 @@ function BruteForce({ ready }: { ready: boolean }) {
     w.onmessage = (e) => {
       setState(e.data);
       if (e.data.done) setRunning(false);
+    };
+    w.onerror = () => {
+      setError("The worker failed. Reload the page and try again.");
+      stop();
     };
     w.postMessage({ kind: "brute", bits });
   };
@@ -166,9 +208,16 @@ function BruteForce({ ready }: { ready: boolean }) {
           </button>
         ))}
       </div>
-      <button className="btn primary wide" onClick={run} disabled={!ready || running}>
-        {running ? "Searching…" : `Brute-force ${bits} bits`}
-      </button>
+      {running ? (
+        <button className="btn wide" onClick={stop}>
+          Stop
+        </button>
+      ) : (
+        <button className="btn primary wide" onClick={run} disabled={!ready}>
+          {`Brute-force ${bits} bits`}
+        </button>
+      )}
+      {error && <p className="err small">{error}</p>}
       {state && (
         <div className="readout mono">
           <div className="row between">
