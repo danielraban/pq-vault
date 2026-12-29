@@ -198,35 +198,60 @@ fn ledger_add(c: &Ctx, index: u32, digest: &[u8; 32], refund: Option<u32>) -> Re
     Ok(())
 }
 
-/// History entries read before giving up (fail closed: refuse to sign).
-const MAX_HISTORY: usize = 10_000;
-const FETCH_THREADS: usize = 8;
+const FETCH_THREADS: usize = 4;
+const RETRIES: u32 = 6;
+
+/// Run an RPC call, retrying transient failures (rate limits, timeouts)
+/// with exponential backoff: 0.5 s, 1 s, 2 s, ...
+fn retry<T, E: std::error::Error + 'static>(mut f: impl FnMut() -> Result<T, E>) -> Res<T> {
+    let mut wait = std::time::Duration::from_millis(500);
+    for attempt in 1.. {
+        match f() {
+            Ok(v) => return Ok(v),
+            Err(_) if attempt < RETRIES => {
+                std::thread::sleep(wait);
+                wait *= 2;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    unreachable!()
+}
 
 /// Digests key `index` really signed, rebuilt from its vault's full on-chain
-/// history (failed transactions included). Only spends whose signature
-/// verifies count, so forged history cannot lock a vault. Any history that
-/// cannot be read is an error, never "nothing signed".
+/// history. Only failed transactions are fetched: a successful spend would
+/// have left a tombstone, so for an open vault a revealed signature can only
+/// sit in a failed one. Dust transfers succeed and cost nothing to skip, so
+/// history spam cannot lock a vault. Only spends whose signature verifies
+/// count, so forged entries cannot lock it either. Listed at `confirmed`,
+/// so failures from seconds ago are seen. Unreadable history is an error,
+/// never "nothing signed".
 fn signed_on_chain(c: &Ctx, index: u32) -> Res<Vec<[u8; 32]>> {
     use solana_rpc_client::rpc_client::GetConfirmedSignaturesForAddress2Config;
     let (vault, _, key) = vault(c, index);
     let mut sigs = vec![];
     let mut before = None;
     loop {
-        let page = c.rpc.get_signatures_for_address_with_config(
-            &vault,
-            GetConfirmedSignaturesForAddress2Config { before, limit: Some(1000), ..Default::default() },
-        )?;
+        let page = retry(|| {
+            c.rpc.get_signatures_for_address_with_config(
+                &vault,
+                GetConfirmedSignaturesForAddress2Config {
+                    before,
+                    limit: Some(1000),
+                    commitment: Some(CommitmentConfig::confirmed()),
+                    ..Default::default()
+                },
+            )
+        })?;
+        let Some(last) = page.last() else { break };
+        before = Some(solana_signature::Signature::from_str(&last.signature)?);
         let full = page.len() == 1000;
-        for s in page {
+        for s in page.iter().filter(|s| s.err.is_some()) {
             sigs.push(solana_signature::Signature::from_str(&s.signature)?);
         }
         if !full {
             break;
         }
-        if sigs.len() >= MAX_HISTORY {
-            return Err(format!("vault {index} has over {MAX_HISTORY} history entries; refusing to sign without reading them all").into());
-        }
-        before = sigs.last().copied();
     }
     // Fetch in parallel; every fetch must succeed.
     let per = sigs.len().div_ceil(FETCH_THREADS).max(1);
@@ -255,14 +280,16 @@ fn signed_on_chain(c: &Ctx, index: u32) -> Res<Vec<[u8; 32]>> {
 fn verified_in_tx(c: &Ctx, sig: &solana_signature::Signature, vault: &Address, key: &core::Key) -> Res<Vec<[u8; 32]>> {
     use solana_rpc_client_types::config::RpcTransactionConfig;
     use solana_transaction_status_client_types::UiTransactionEncoding;
-    let tx = c.rpc.get_transaction_with_config(
-        sig,
-        RpcTransactionConfig {
-            encoding: Some(UiTransactionEncoding::Base64),
-            commitment: Some(CommitmentConfig::confirmed()),
-            max_supported_transaction_version: Some(0),
-        },
-    )?;
+    let tx = retry(|| {
+        c.rpc.get_transaction_with_config(
+            sig,
+            RpcTransactionConfig {
+                encoding: Some(UiTransactionEncoding::Base64),
+                commitment: Some(CommitmentConfig::confirmed()),
+                max_supported_transaction_version: Some(0),
+            },
+        )
+    })?;
     let tx = tx.transaction.transaction.decode().ok_or("cannot decode transaction")?;
     let keys = tx.message.static_account_keys();
     let mut out = vec![];

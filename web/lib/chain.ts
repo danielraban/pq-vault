@@ -104,35 +104,49 @@ export async function scan(seed: Uint8Array, reserved: (i: number) => boolean): 
   throw new Error(`no fresh index below ${MAX_INDEX}`);
 }
 
-const MAX_HISTORY = 10_000;
-const FETCH_BATCH = 10;
+const FETCH_BATCH = 4;
+
+/** Retry transient RPC failures (rate limits, timeouts): 0.5 s, 1 s, 2 s, ... */
+async function withRetry<T>(f: () => Promise<T>, tries = 6): Promise<T> {
+  for (let i = 1, wait = 500; ; i++, wait *= 2) {
+    try {
+      return await f();
+    } catch (e) {
+      if (i >= tries) throw e;
+      await new Promise((r) => setTimeout(r, wait));
+    }
+  }
+}
 
 /**
  * Digests key `index` really signed, rebuilt from its vault's full on-chain
- * history (failed transactions included). Only spends whose signature
- * verifies count, so forged history cannot lock a vault. History that
- * cannot be read in full throws: the caller must refuse to sign.
+ * history. Only failed transactions are fetched: a successful spend would
+ * have left a tombstone, so for an open vault a revealed signature can only
+ * sit in a failed one. Dust transfers succeed and are skipped, so history
+ * spam cannot lock a vault. Only spends whose signature verifies count, so
+ * forged entries cannot lock it either. Listed at `confirmed`, so failures
+ * from seconds ago are seen. Unreadable history throws: the caller must
+ * refuse to sign.
  */
 export async function signedOnChain(seed: Uint8Array, index: number): Promise<string[]> {
   const vault = vaultAddress(seed, index);
-  const sigs: Signature[] = [];
+  const failed: Signature[] = [];
   for (let before: Signature | undefined; ; ) {
-    const page = await rpc.getSignaturesForAddress(vault, { limit: 1000, before }).send();
-    sigs.push(...page.map((p) => p.signature));
+    const page = await withRetry(() => rpc.getSignaturesForAddress(vault, { limit: 1000, before, commitment: "confirmed" }).send());
+    failed.push(...page.filter((p) => p.err !== null).map((p) => p.signature));
     if (page.length < 1000) break;
-    if (sigs.length >= MAX_HISTORY) throw new Error(`vault ${index} has over ${MAX_HISTORY} history entries; refusing to sign without reading them all`);
-    before = sigs[sigs.length - 1];
+    before = page[page.length - 1].signature;
   }
   const out: string[] = [];
-  for (let i = 0; i < sigs.length; i += FETCH_BATCH) {
-    const batch = await Promise.all(sigs.slice(i, i + FETCH_BATCH).map((sig) => verifiedInTx(seed, index, sig)));
+  for (let i = 0; i < failed.length; i += FETCH_BATCH) {
+    const batch = await Promise.all(failed.slice(i, i + FETCH_BATCH).map((sig) => verifiedInTx(seed, index, sig)));
     out.push(...batch.flat());
   }
   return out;
 }
 
 async function verifiedInTx(seed: Uint8Array, index: number, signature: Signature): Promise<string[]> {
-  const tx = await rpc.getTransaction(signature, { encoding: "base64", maxSupportedTransactionVersion: 0, commitment: "confirmed" }).send();
+  const tx = await withRetry(() => rpc.getTransaction(signature, { encoding: "base64", maxSupportedTransactionVersion: 0, commitment: "confirmed" }).send());
   if (!tx) throw new Error(`could not read transaction ${signature}; refusing to sign`);
   const wire = getBase64Encoder().encode(tx.transaction[0]);
   const msg = getCompiledTransactionMessageDecoder().decode(getTransactionDecoder().decode(wire).messageBytes);
