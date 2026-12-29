@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import { address, type Address } from "@solana/kit";
 import { getWallets } from "@wallet-standard/app";
 import type { Wallet, WalletAccount } from "@wallet-standard/base";
@@ -8,9 +9,10 @@ import { StandardConnect, type StandardConnectFeature } from "@wallet-standard/f
 import { SolanaSignTransaction } from "@solana/wallet-standard-features";
 import * as chain from "@/lib/chain";
 import * as store from "@/lib/seed";
+import { Copy } from "@/components/copy";
 
 type Phase = "loading" | "setup" | "locked" | "ready";
-type Log = { label: string; sent?: chain.Sent; error?: string };
+type Log = { label: string; sent?: chain.Sent; error?: string; at: Date };
 /** What a key committed to sign, stored in the ledger before signing. */
 type Spend = { op: "split"; amount: string; to: string; refund: number } | { op: "close"; to: string };
 
@@ -57,9 +59,9 @@ export function VaultApp() {
     setBusy(true);
     try {
       const sent = await fn();
-      setLogs((l) => [{ label, sent: sent || undefined }, ...l]);
+      setLogs((l) => [{ label, sent: sent || undefined, at: new Date() }, ...l]);
     } catch (e) {
-      setLogs((l) => [{ label, error: (e as Error).message }, ...l]);
+      setLogs((l) => [{ label, error: (e as Error).message, at: new Date() }, ...l]);
     } finally {
       setBusy(false);
       if (seed) refresh(seed);
@@ -117,50 +119,68 @@ export function VaultApp() {
       return chain.send(wallet!.wallet, wallet!.account, chain.SPEND_CU, [chain.splitIx(seed!, v.index, amount, to, s.refund)]);
     });
 
-  if (phase === "loading") return <p className="muted">Loading…</p>;
+  if (phase === "loading") return <div className="card center-card shimmer">Loading signer…</div>;
   if (phase === "setup") return <Setup onDone={(s) => (setSeed(s), setPhase("ready"))} />;
   if (phase === "locked") return <Unlock onDone={(s) => (setSeed(s), setPhase("ready"))} onReset={() => (store.forgetSeed(), setPhase("setup"))} />;
 
+  const total = vaults.reduce((a, v) => a + v.lamports, 0n);
   return (
-    <div className="stack">
-      <WalletBar wallet={wallet} onConnect={setWallet} />
-      <section className="card">
-        <h2>Vaults</h2>
-        {scanError && <p className="err">{scanError}</p>}
-        {vaults.length === 0 && !scanError && <p className="muted">No open vaults.</p>}
-        {vaults.map((v) => (
-          <VaultRow key={v.address} vault={v} fresh={fresh} payer={wallet?.account.address} busy={busy} onSpend={(s) => spend(v, s)} />
-        ))}
-        <OpenForm index={fresh} busy={busy || !wallet} onOpen={open} />
-      </section>
-      <section className="card">
-        <h2>Activity</h2>
-        {logs.length === 0 && <p className="muted">Transactions show here with compute units and time to confirm.</p>}
+    <div className="dash">
+      <NavWallet wallet={wallet} onConnect={setWallet} />
+      <div className="dash-main">
+        <div className="summary card glow">
+          <div>
+            <span className="eyebrow">Total in vaults</span>
+            <div className="big mono">
+              {fmt(total)} <span>SOL</span>
+            </div>
+          </div>
+          <div className="summary-meta">
+            <span className="pill">{vaults.length} open</span>
+            <span className="pill">next key #{fresh}</span>
+            <button className="btn ghost sm" onClick={() => (setSeed(null), setPhase("locked"))}>
+              Lock
+            </button>
+          </div>
+        </div>
+        {!wallet && <FeePayerHint />}
+        {scanError && <p className="err card">{scanError}</p>}
+        <div className="vault-grid">
+          {vaults.map((v) => (
+            <VaultCard key={v.address} vault={v} fresh={fresh} payer={wallet?.account.address} busy={busy} onSpend={(s) => spend(v, s)} />
+          ))}
+          <OpenCard index={fresh} busy={busy} connected={!!wallet} onOpen={open} />
+        </div>
+      </div>
+      <aside className="card activity">
+        <div className="row between">
+          <h3>Activity</h3>
+          <span className="eyebrow">{chain.CLUSTER}</span>
+        </div>
+        {logs.length === 0 && <p className="muted small">Transactions appear here with compute units and time to confirm.</p>}
         <ul className="log">
           {logs.map((l, i) => (
-            <li key={i} className={l.error ? "err" : ""}>
-              {l.label}:{" "}
-              {l.error ??
-                (l.sent ? (
-                  <>
-                    <a href={chain.explorer(l.sent.signature)} target="_blank" rel="noreferrer">
-                      {short(l.sent.signature)}
-                    </a>{" "}
-                    · {l.sent.computeUnits?.toString() ?? "?"} CU · confirmed in {l.sent.ms} ms
-                  </>
-                ) : (
-                  "done"
-                ))}
+            <li key={i} className={l.error ? "bad" : "ok"}>
+              <div className="log-head">
+                <span className="log-dot" aria-hidden="true" />
+                <span>{l.label}</span>
+                <time className="muted mono">{l.at.toLocaleTimeString()}</time>
+              </div>
+              {l.error ? (
+                <p className="err small">{l.error}</p>
+              ) : l.sent ? (
+                <div className="log-meta mono small">
+                  <a href={chain.explorer(l.sent.signature)} target="_blank" rel="noreferrer">
+                    {short(l.sent.signature)} ↗
+                  </a>
+                  <span>{l.sent.computeUnits?.toString() ?? "?"} CU</span>
+                  <span>{l.sent.ms} ms</span>
+                </div>
+              ) : null}
             </li>
           ))}
         </ul>
-      </section>
-      <p className="muted small">
-        Program <code>{chain.PROGRAM}</code> on {chain.CLUSTER}.{" "}
-        <button className="link" onClick={() => (setSeed(null), setPhase("locked"))}>
-          Lock
-        </button>
-      </p>
+      </aside>
     </div>
   );
 }
@@ -172,6 +192,7 @@ function Setup({ onDone }: { onDone: (seed: Uint8Array) => void }) {
   const [saved, setSaved] = useState(false);
   const [pass, setPass] = useState("");
   const [error, setError] = useState("");
+  const hex = store.toHex(seed);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -185,35 +206,50 @@ function Setup({ onDone }: { onDone: (seed: Uint8Array) => void }) {
   };
 
   return (
-    <form className="card stack" onSubmit={submit}>
-      <div className="tabs">
-        <button type="button" className={mode === "new" ? "on" : ""} onClick={() => setMode("new")}>
-          New seed
+    <form className="card center-card glow stack" onSubmit={submit}>
+      <div className="tabs" role="tablist">
+        <button type="button" role="tab" aria-selected={mode === "new"} className={mode === "new" ? "on" : ""} onClick={() => setMode("new")}>
+          Create seed
         </button>
-        <button type="button" className={mode === "import" ? "on" : ""} onClick={() => setMode("import")}>
+        <button type="button" role="tab" aria-selected={mode === "import"} className={mode === "import" ? "on" : ""} onClick={() => setMode("import")}>
           Restore
         </button>
       </div>
       {mode === "new" ? (
         <>
-          <p>This seed controls every vault you open. Write it down and keep it offline. Anyone with it can spend your vaults.</p>
-          <code className="seed">{store.toHex(seed)}</code>
+          <div>
+            <span className="eyebrow">Step 1 · back it up</span>
+            <p className="muted small">This seed controls every vault you open. Write it down and keep it offline. Anyone with it can spend your vaults.</p>
+          </div>
+          <div className="seed-grid mono" aria-label="Seed backup">
+            {hex.match(/.{8}/g)!.map((g, i) => (
+              <span key={i}>
+                <i>{i + 1}</i>
+                {g}
+              </span>
+            ))}
+          </div>
+          <div className="row">
+            <Copy text={hex} label="Copy seed" />
+          </div>
           <label className="check">
-            <input type="checkbox" checked={saved} onChange={(e) => setSaved(e.target.checked)} /> I saved my seed
+            <input type="checkbox" checked={saved} onChange={(e) => setSaved(e.target.checked)} /> I saved my seed somewhere safe
           </label>
         </>
       ) : (
         <label>
-          Seed backup (64 hex characters)
-          <input value={backup} onChange={(e) => setBackup(e.target.value)} autoComplete="off" spellCheck={false} />
+          <span className="eyebrow">Seed backup · 64 hex characters</span>
+          <input className="mono" value={backup} onChange={(e) => setBackup(e.target.value)} autoComplete="off" spellCheck={false} />
         </label>
       )}
       <label>
-        Passphrase for this device
-        <input type="password" value={pass} onChange={(e) => setPass(e.target.value)} autoComplete="new-password" />
+        <span className="eyebrow">{mode === "new" ? "Step 2 · " : ""}Passphrase for this device</span>
+        <input type="password" value={pass} onChange={(e) => setPass(e.target.value)} autoComplete="new-password" placeholder="10+ characters" />
       </label>
-      {error && <p className="err">{error}</p>}
-      <button disabled={mode === "new" && !saved}>Continue</button>
+      {error && <p className="err small">{error}</p>}
+      <button className="btn primary wide" disabled={mode === "new" && !saved}>
+        Continue
+      </button>
     </form>
   );
 }
@@ -223,7 +259,7 @@ function Unlock({ onDone, onReset }: { onDone: (seed: Uint8Array) => void; onRes
   const [error, setError] = useState("");
   return (
     <form
-      className="card stack"
+      className="card center-card glow stack"
       onSubmit={async (e) => {
         e.preventDefault();
         try {
@@ -233,20 +269,24 @@ function Unlock({ onDone, onReset }: { onDone: (seed: Uint8Array) => void; onRes
         }
       }}
     >
+      <div>
+        <span className="eyebrow">Locked</span>
+        <h3>Unlock your vaults</h3>
+      </div>
       <label>
-        Passphrase
-        <input type="password" value={pass} onChange={(e) => setPass(e.target.value)} autoFocus autoComplete="current-password" />
+        <span className="eyebrow">Passphrase</span>
+        <input type="password" value={pass} onChange={(e) => setPass(e.target.value)} autoComplete="current-password" />
       </label>
-      {error && <p className="err">{error}</p>}
-      <button>Unlock</button>
-      <button type="button" className="link" onClick={() => confirm("Remove the seed from this device? You need your backup to restore it.") && onReset()}>
+      {error && <p className="err small">{error}</p>}
+      <button className="btn primary wide">Unlock</button>
+      <button type="button" className="btn ghost wide" onClick={() => confirm("Remove the seed from this device? You need your backup to restore it.") && onReset()}>
         Use a different seed
       </button>
     </form>
   );
 }
 
-function WalletBar({ wallet, onConnect }: { wallet: { account: WalletAccount } | null; onConnect: (w: { wallet: Wallet; account: WalletAccount }) => void }) {
+function useWallets() {
   const [wallets, setWallets] = useState<readonly Wallet[]>([]);
   useEffect(() => {
     const api = getWallets();
@@ -254,77 +294,145 @@ function WalletBar({ wallet, onConnect }: { wallet: { account: WalletAccount } |
     usable();
     return api.on("register", usable);
   }, []);
+  return wallets;
+}
 
-  if (wallet) return <p className="card">Fee payer: <code>{wallet.account.address}</code></p>;
-  return (
-    <section className="card">
-      <h2>Fee payer</h2>
-      <p className="muted">A normal wallet pays network fees only (0.000005 SOL a transaction). It never controls vault funds.</p>
-      {wallets.length === 0 && <p className="muted">No Solana wallet found. Install Phantom, Solflare or Backpack and switch it to {chain.CLUSTER}.</p>}
-      <div className="row">
+/** Wallet control, portalled into the top nav (#nav-wallet in layout.tsx). */
+function NavWallet({ wallet, onConnect }: { wallet: { account: WalletAccount } | null; onConnect: (w: { wallet: Wallet; account: WalletAccount }) => void }) {
+  const wallets = useWallets();
+  // Rendered only after the client has unlocked (never during prerender), so
+  // the document exists here.
+  const slot = document.getElementById("nav-wallet");
+  if (!slot) return null;
+  const connect = async (w: Wallet) => {
+    const { accounts } = await (w.features as StandardConnectFeature)[StandardConnect].connect();
+    if (accounts[0]) onConnect({ wallet: w, account: accounts[0] });
+  };
+  const body = wallet ? (
+    <span className="btn connected wallet" title={wallet.account.address}>
+      <span className="dot" aria-hidden="true" />
+      {short(wallet.account.address)}
+    </span>
+  ) : wallets.length === 1 ? (
+    <button className="btn primary wallet" onClick={() => connect(wallets[0])}>
+      Connect {wallets[0].name}
+    </button>
+  ) : wallets.length > 1 ? (
+    <details className="wallet wallet-pick">
+      <summary className="btn primary">Connect wallet</summary>
+      <div className="menu-panel">
         {wallets.map((w) => (
-          <button
-            key={w.name}
-            onClick={async () => {
-              const { accounts } = await (w.features as StandardConnectFeature)[StandardConnect].connect();
-              if (accounts[0]) onConnect({ wallet: w, account: accounts[0] });
-            }}
-          >
+          <button key={w.name} className="btn" onClick={() => connect(w)}>
             {w.name}
           </button>
         ))}
       </div>
-    </section>
+    </details>
+  ) : (
+    <a className="btn wallet" href="https://phantom.app/download" target="_blank" rel="noreferrer">
+      Get a wallet
+    </a>
+  );
+  return createPortal(body, slot);
+}
+
+function FeePayerHint() {
+  return (
+    <div className="card hint">
+      <span className="eyebrow">Fee payer</span>
+      <p className="small">
+        Connect a Solana wallet (Phantom, Solflare, Backpack) set to <b>{chain.CLUSTER}</b> to pay network fees: 0.000005 SOL per transaction. It
+        never controls vault funds.
+      </p>
+    </div>
   );
 }
 
-function OpenForm({ index, busy, onOpen }: { index: number; busy: boolean; onOpen: (sol: string) => void }) {
+function OpenCard({ index, busy, connected, onOpen }: { index: number; busy: boolean; connected: boolean; onOpen: (sol: string) => void }) {
   const [sol, setSol] = useState("0.1");
   return (
     <form
-      className="row"
+      className="card vault-card open-card"
       onSubmit={(e) => {
         e.preventDefault();
         onOpen(sol);
       }}
     >
-      <input value={sol} onChange={(e) => setSol(e.target.value)} inputMode="decimal" aria-label="SOL to deposit" />
-      <button disabled={busy}>Open vault {index}</button>
+      <div className="row between">
+        <span className="eyebrow">New vault · key #{index}</span>
+        <span className="plus" aria-hidden="true">+</span>
+      </div>
+      <label>
+        <span className="sr">SOL to deposit</span>
+        <div className="amount">
+          <input value={sol} onChange={(e) => setSol(e.target.value)} inputMode="decimal" aria-label="SOL to deposit" />
+          <span className="mono">SOL</span>
+        </div>
+      </label>
+      <button className="btn primary wide" disabled={busy || !connected}>
+        {connected ? `Open vault #${index}` : "Connect a wallet first"}
+      </button>
     </form>
   );
 }
 
-function VaultRow({ vault, fresh, payer, busy, onSpend }: { vault: chain.Vault; fresh: number; payer?: string; busy: boolean; onSpend: (s: Spend) => void }) {
+function VaultCard({ vault, fresh, payer, busy, onSpend }: { vault: chain.Vault; fresh: number; payer?: string; busy: boolean; onSpend: (s: Spend) => void }) {
+  const [mode, setMode] = useState<"send" | "all">("send");
   const [amount, setAmount] = useState("");
   const [to, setTo] = useState("");
   const pending = store.reserved(vault.address);
   const target = (to || payer || "") as Address;
   return (
-    <div className="vault">
+    <div className="card vault-card">
       <div className="row between">
-        <span>
-          #{vault.index} <code>{short(vault.address)}</code>
+        <span className="eyebrow">Vault #{vault.index}</span>
+        <span className="addr-chip mono">
+          {short(vault.address)} <Copy text={vault.address} label="Copy address" icon />
         </span>
-        <strong>{fmt(vault.lamports)} SOL</strong>
+      </div>
+      <div className="big mono">
+        {fmt(vault.lamports)} <span>SOL</span>
       </div>
       {pending ? (
-        <div className="row">
-          <span className="muted">Signed but not confirmed.</span>
-          <button disabled={busy || !payer} onClick={() => onSpend(JSON.parse(pending))}>
+        <div className="stack">
+          <p className="warn small">Signed but not confirmed. Only the same request can be sent again.</p>
+          <button className="btn primary wide" disabled={busy || !payer} onClick={() => onSpend(JSON.parse(pending))}>
             Retry
           </button>
         </div>
       ) : (
         <form
-          className="row"
+          className="stack"
           onSubmit={(e) => {
             e.preventDefault();
-            onSpend(amount ? { op: "split", amount, to: target, refund: fresh } : { op: "close", to: target });
+            onSpend(mode === "send" ? { op: "split", amount, to: target, refund: fresh } : { op: "close", to: target });
           }}
         >
-          <input placeholder="SOL (empty: all)" value={amount} onChange={(e) => setAmount(e.target.value)} inputMode="decimal" />
-          <input placeholder={payer ? "to (default: your wallet)" : "to address"} value={to} onChange={(e) => setTo(e.target.value)} spellCheck={false} />
-          <button disabled={busy || !payer || !target}>{amount ? "Send" : "Withdraw all"}</button>
+          <div className="tabs sm" role="tablist">
+            <button type="button" role="tab" aria-selected={mode === "send"} className={mode === "send" ? "on" : ""} onClick={() => setMode("send")}>
+              Send
+            </button>
+            <button type="button" role="tab" aria-selected={mode === "all"} className={mode === "all" ? "on" : ""} onClick={() => setMode("all")}>
+              Withdraw all
+            </button>
+          </div>
+          {mode === "send" && (
+            <div className="amount">
+              <input placeholder="0.00" value={amount} onChange={(e) => setAmount(e.target.value)} inputMode="decimal" aria-label="SOL to send" />
+              <span className="mono">SOL</span>
+            </div>
+          )}
+          <input
+            className="mono"
+            placeholder={payer ? "To: your wallet (or paste an address)" : "Recipient address"}
+            value={to}
+            onChange={(e) => setTo(e.target.value)}
+            spellCheck={false}
+            aria-label="Recipient address"
+          />
+          <button className="btn primary wide" disabled={busy || !payer || !target || (mode === "send" && !amount)}>
+            {!payer ? "Connect a wallet first" : mode === "send" ? "Send" : "Withdraw everything"}
+          </button>
         </form>
       )}
     </div>

@@ -303,6 +303,12 @@ Balances matched after each step: the recipient received exactly 0.1 SOL, and va
 - The WASM file is imported next to its JS, so the bundler emits it with a content hash for immutable caching.
 - Security headers in `web/vercel.json`: a Content Security Policy that allows scripts only from self (`'unsafe-inline'` is needed for the static export's inline bootstrap, plus `'wasm-unsafe-eval'`) and network calls only to Solana RPC; `frame-ancestors 'none'`; HSTS; `no-referrer`.
 - Hosted on Vercel as project `pq-vault` (root `web/`, linked to GitHub so every push to `main` deploys), at `vault.daniel.london` (DNS already on Vercel).
+- **UI (29 December 2026).** The design follows the agentpad and quant-pad sites:
+  - **Type and palette:** Space Grotesk for body text, IBM Plex Mono for labels and numbers, and Unbounded for display headings, all self-hosted by `next/font`. Near-black panels with an electric cyan (`#3ef0ff`) and violet (`#8b5cff`) accent.
+  - **Hero art:** a static server-rendered SVG of the real key shape, 36 hash chains of 16 links. One link is lit per chain, with digits summing to the target sum 297. It loads no JS and no image, and its animation stops under `prefers-reduced-motion`.
+  - **Responsive:** mobile-first with breakpoints at 640 px and 1,024 px. Touch targets are at least 44 px, inputs are 16 px so iOS doesn't zoom, and there is no sideways scroll at 375 px.
+  - **Writeup:** a sticky table of contents built from this file's headings.
+  - **Measured locally:** Lighthouse mobile scores 100 for accessibility, best practices and SEO. LCP is 67 ms with CLS 0.
 - A browser test restored the CLI's devnet seed, locally and again on the production site, and found the same vaults as the CLI. After the tombstone upgrade it found vaults 0 to 3 spent and next fresh index 4 from account state alone, which matches the CLI.
 
 ### Code review and fixes (same day)
