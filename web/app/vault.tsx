@@ -104,7 +104,7 @@ export function VaultApp() {
       const prior = store.reserved(v.address);
       if (prior !== undefined && prior !== message) throw new Error("this vault's key already signed a different request");
       const digest = chain.requestDigest(v.address, s.op === "close", amount, to, refundAddr);
-      if ((await chain.signedOnChain(v.address)).some((d) => d !== digest)) {
+      if ((await chain.signedOnChain(seed!, v.index)).some((d) => d !== digest)) {
         throw new Error("this vault's key signed a different request on-chain; refusing so it cannot be forged");
       }
       store.reserve(v.address, message);

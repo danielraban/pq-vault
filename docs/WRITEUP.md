@@ -180,7 +180,7 @@ A signature becomes public as soon as a transaction carrying it lands, even if t
 
 1. **Check before committing.** Clients refuse a request the program would reject before recording or signing anything: an amount that is zero, unparseable or over the balance; a recipient that is the vault or its refund vault; or a new recipient that would end up below the rent-exempt minimum. A program recipient gets a warning, because SOL sent to a program is lost (this Agave version accepts the credit).
 2. **Ledger.** Before signing, the client records the one request the key may sign. The CLI uses `~/.pq-vault/ledger-<program>`, fsynced, with the refund index. The web uses `localStorage`, keyed by vault address and namespaced per program. A different request is refused, and the same request is allowed as a safe retry. Removing the seed from the browser leaves the ledger in place.
-3. **Chain history.** Before signing for an open vault, clients read its transaction history and rebuild each earlier spend's digest with the shared `ix_digest` function (failed transactions included). If any earlier digest differs from the new request, the client refuses. This covers a ledger lost to a new device or cleared storage.
+3. **Chain history.** Before signing for an open vault, clients read its **entire** transaction history, paging 1,000 entries at a time and fetching transactions in parallel batches, failed transactions included. The shared `signed_digest` function rebuilds each earlier spend's digest and counts it **only if its WOTS signature verifies** against the vault's key. If any verified earlier digest differs from the new request, the client refuses. History that cannot be read in full (an RPC error, a missing transaction, or more than 10,000 entries) means refuse, never "nothing signed". This covers a ledger lost to a new device or cleared storage, and forged entries cannot lock a vault because they do not verify.
 
 New vaults and change go only to **fresh** indices: no account at the address and no ledger entry. Topping up an open vault is allowed only while its key has never signed.
 
@@ -210,7 +210,8 @@ What it does **not** protect against, stated plainly:
 4. **Fee payer availability.** Spending needs some Ed25519 account to pay fees. If Ed25519 falls entirely, fee payment needs another path. That is a Solana protocol question that no user program can solve.
 5. **Parameter security.** The security level comes from the crate's DKKW25 parameter choices (table in section 2). This project did not analyse those parameters independently.
 6. **Sends to tombstones.** Someone can still send SOL to a spent vault's address with a plain transfer. Those lamports sit in the tombstone and no instruction can move them. Clients never show spent addresses as deposit targets.
-7. **Pruned history and the failed-spend check.** The history check in section 6 sees only what the RPC returns. A failed spend older than a pruning RPC keeps would be missed if the local ledger is also gone. Keeping the ledger, which the clients now do, is the main defence.
+7. **Pruned history and the failed-spend check.** The history check in section 6 sees only what the RPC returns. A failed spend older than a pruning RPC keeps would be missed if the local ledger is also gone. Keeping the ledger, which the clients now do, is the main defence; on mainnet, use an RPC with full history.
+9. **History spam.** Anyone can add entries to a vault's history with dust transfers. Each entry costs the attacker a fee, and the client reads them all. Past 10,000 entries the client refuses to sign until the history can be read in full, so spam can delay a spend but cannot cause a second signature.
 8. **A key whose only signed request cannot succeed.** If a failed request can never succeed (for example, it targets a recipient that later becomes invalid), the clients will refuse every other request for that key, so its funds stay put. This is deliberate: a stuck vault is better than a forgeable one.
 
 ## 8. Tests
@@ -227,7 +228,7 @@ What it does **not** protect against, stated plainly:
 
 Also run:
 
-- `cargo test -p pq-vault-core` covers deterministic keys, keys that differ per program, deterministic signatures, verification, rejection of a wrong digest, `ix_digest` rebuilding split and close digests, and a fixed vector.
+- `cargo test -p pq-vault-core` covers deterministic keys, keys that differ per program, deterministic signatures, verification, rejection of a wrong digest, `signed_digest` counting real spends and ignoring forged signatures, changed recipients and other vaults, and a fixed vector.
 - `npm test` in `web/` loads the WASM build in Node and checks it produces the **same bytes** as native Rust for the shared vector `web/lib/vector.txt` (vault address, bump and the full 858-byte split instruction).
 
 ## 9. Build log
@@ -317,6 +318,14 @@ A code review of the first version found seven problems. Each one was confirmed 
 | 6 | The vault scan made one history call per closed vault and could loop forever on RPC errors. | Batched account lookups (100 per call), capped at 10,000 indices, errors shown. |
 | 7 | Mainnet settings could not work: one cluster name had to serve as both the RPC host and the wallet chain ID. | Explicit cluster map (RPC URL, `solana:devnet` / `solana:mainnet`, explorer link), validated at startup. |
 | 8 | Found while testing: a new recipient below the rent-exempt minimum makes the spend fail after signing. | Rent check before committing. |
+
+A second review, after those fixes, found three more:
+
+| # | Finding | Fix |
+|---|---|---|
+| 9 | The history check trusted any well-formed spend instruction without checking its signature. Anyone could send a failing close with a garbage signature and lock the vault in both clients. | `signed_digest` counts a past spend only if its signature verifies against the vault's key. Tested on devnet: a forged close (`4SqtTMXW…`, failed with `BadSignature`) was ignored and the owner's close went through (`4tJE8GeS…`). |
+| 10 | The history check read only the first 1,000 entries, one fetch at a time, and skipped transactions the RPC could not return. | Full pagination, parallel fetches, fail closed on any unreadable entry or past 10,000 entries. The genuine failed-spend test was repeated on vault 5 (`2XAMiGhP…`, `ComputationalBudgetExceeded`): a different request was refused and the identical retry succeeded (`3uJEyNXp…`). |
+| 11 | Vaults opened under the first key derivation would no longer show in the clients. | No migration needed: a `getProgramAccounts` query found 4 vault accounts on the devnet program, all tombstones, none open. Recorded here as a breaking change to devnet key derivation (`/v2`). |
 
 Devnet after the upgrade (program upgraded in place, transaction `5NWuy8v5X318C4bcbihREP4Ri48fVV7pz71PVWzeMRzkngLom7AjLHHKWxuFUkyUTCoworHgPkw6LDKAdNARMNRa`):
 

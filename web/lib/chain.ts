@@ -104,28 +104,46 @@ export async function scan(seed: Uint8Array, reserved: (i: number) => boolean): 
   throw new Error(`no fresh index below ${MAX_INDEX}`);
 }
 
+const MAX_HISTORY = 10_000;
+const FETCH_BATCH = 10;
+
 /**
- * Digests this vault's key already signed, rebuilt from its on-chain
- * history (failed transactions included). Catches attempts a lost or
- * cleared ledger no longer knows about.
+ * Digests key `index` really signed, rebuilt from its vault's full on-chain
+ * history (failed transactions included). Only spends whose signature
+ * verifies count, so forged history cannot lock a vault. History that
+ * cannot be read in full throws: the caller must refuse to sign.
  */
-export async function signedOnChain(vault: Address): Promise<string[]> {
-  const vaultHex = toHex(bytes(vault));
-  const sigs = await rpc.getSignaturesForAddress(vault).send();
+export async function signedOnChain(seed: Uint8Array, index: number): Promise<string[]> {
+  const vault = vaultAddress(seed, index);
+  const sigs: Signature[] = [];
+  for (let before: Signature | undefined; ; ) {
+    const page = await rpc.getSignaturesForAddress(vault, { limit: 1000, before }).send();
+    sigs.push(...page.map((p) => p.signature));
+    if (page.length < 1000) break;
+    if (sigs.length >= MAX_HISTORY) throw new Error(`vault ${index} has over ${MAX_HISTORY} history entries; refusing to sign without reading them all`);
+    before = sigs[sigs.length - 1];
+  }
   const out: string[] = [];
-  for (const { signature } of sigs) {
-    const tx = await rpc.getTransaction(signature, { encoding: "base64", maxSupportedTransactionVersion: 0, commitment: "confirmed" }).send();
-    if (!tx) continue;
-    const wire = getBase64Encoder().encode(tx.transaction[0]);
-    const msg = getCompiledTransactionMessageDecoder().decode(getTransactionDecoder().decode(wire).messageBytes);
-    // Legacy and v0 messages carry `instructions`; every vault spend is one of these.
-    if (!("instructions" in msg)) throw new Error(`unsupported message version in ${signature}`);
-    for (const ix of msg.instructions) {
-      if (msg.staticAccounts[ix.programAddressIndex] !== PROGRAM) continue;
-      const keys = new Uint8Array((ix.accountIndices ?? []).flatMap((i: number) => (msg.staticAccounts[i] ? [...bytes(msg.staticAccounts[i])] : [])));
-      const r = wasm.ix_digest(programBytes, (ix.data ?? new Uint8Array()) as Uint8Array, keys);
-      if (r.length === 64 && toHex(r.subarray(0, 32)) === vaultHex) out.push(toHex(r.subarray(32)));
-    }
+  for (let i = 0; i < sigs.length; i += FETCH_BATCH) {
+    const batch = await Promise.all(sigs.slice(i, i + FETCH_BATCH).map((sig) => verifiedInTx(seed, index, sig)));
+    out.push(...batch.flat());
+  }
+  return out;
+}
+
+async function verifiedInTx(seed: Uint8Array, index: number, signature: Signature): Promise<string[]> {
+  const tx = await rpc.getTransaction(signature, { encoding: "base64", maxSupportedTransactionVersion: 0, commitment: "confirmed" }).send();
+  if (!tx) throw new Error(`could not read transaction ${signature}; refusing to sign`);
+  const wire = getBase64Encoder().encode(tx.transaction[0]);
+  const msg = getCompiledTransactionMessageDecoder().decode(getTransactionDecoder().decode(wire).messageBytes);
+  // Legacy and v0 messages carry `instructions`; every vault spend is one of these.
+  if (!("instructions" in msg)) throw new Error(`unsupported message version in ${signature}`);
+  const out: string[] = [];
+  for (const ix of msg.instructions) {
+    if (msg.staticAccounts[ix.programAddressIndex] !== PROGRAM) continue;
+    const keys = new Uint8Array((ix.accountIndices ?? []).flatMap((i: number) => (msg.staticAccounts[i] ? [...bytes(msg.staticAccounts[i])] : [])));
+    const d = wasm.signed_digest(seed, index, programBytes, (ix.data ?? new Uint8Array()) as Uint8Array, keys);
+    if (d.length === 32) out.push(toHex(d));
   }
   return out;
 }

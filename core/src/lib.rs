@@ -61,21 +61,27 @@ pub fn sign(seed: &[u8; 32], program: &[u8; 32], index: u32, digest: &[u8; 32]) 
     secret(seed, program, index).sign_at(0, digest, fill).expect("salt").into_bytes()
 }
 
-/// For a past top-level instruction to the vault program, the vault it
-/// spends and the digest its signature covers. `None` if it is not a
-/// well-formed spend. Clients use this to rebuild, from chain history, what
-/// a key already signed, so a lost ledger cannot lead to a second signature.
-pub fn ix_digest(program: &[u8; 32], data: &[u8], accounts: &[[u8; 32]]) -> Option<([u8; 32], [u8; 32])> {
-    match (data.split_first()?, accounts) {
-        ((&SPLIT, rest), [vault, recipient, refund, ..]) if rest.len() == 8 + SIGNATURE_LEN => {
+/// For a past top-level instruction to the vault program, the digest the
+/// key of `vault` really signed, or `None`. `None` unless the instruction is
+/// a well-formed split or close of `vault` whose signature verifies against
+/// `key`. Clients use this to rebuild, from chain history, what a key
+/// already signed, so a lost ledger cannot lead to a second signature.
+/// Verifying matters: anyone can put a failed transaction with a garbage
+/// signature into a vault's history, and that must not lock the vault.
+pub fn signed_digest(program: &[u8; 32], vault: &[u8; 32], key: &Key, data: &[u8], accounts: &[[u8; 32]]) -> Option<[u8; 32]> {
+    let (digest, sig) = match (data.split_first()?, accounts) {
+        ((&SPLIT, rest), [v, recipient, refund, ..]) if v == vault && rest.len() == 8 + SIGNATURE_LEN => {
             let amount = u64::from_le_bytes(rest[..8].try_into().ok()?);
-            Some((*vault, split_digest(program, vault, amount, recipient, refund)))
+            (split_digest(program, vault, amount, recipient, refund), &rest[8..])
         }
-        ((&CLOSE, rest), [vault, recipient, ..]) if rest.len() == SIGNATURE_LEN => {
-            Some((*vault, close_digest(program, vault, recipient)))
+        ((&CLOSE, rest), [v, recipient, ..]) if v == vault && rest.len() == SIGNATURE_LEN => {
+            (close_digest(program, vault, recipient), rest)
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    let key = solana_winternitz::VerifyingKey::from_bytes(key);
+    key.verify(&digest, solana_winternitz::Signature::ref_from_bytes(sig).ok()?).ok()?;
+    Some(digest)
 }
 
 /// State of a vault account as fetched from RPC.
@@ -179,12 +185,16 @@ mod wasm {
         .to_vec())
     }
 
-    /// `vault(32) ‖ digest(32)` for a past spend instruction, or empty.
+    /// The digest key `index` really signed in a past instruction (32
+    /// bytes), or empty if it is not a verified spend of that vault.
     /// `accounts` is the instruction's account keys, 32 bytes each.
     #[wasm_bindgen]
-    pub fn ix_digest(program: &[u8], data: &[u8], accounts: &[u8]) -> Result<Vec<u8>, JsError> {
+    pub fn signed_digest(seed: &[u8], index: u32, program: &[u8], data: &[u8], accounts: &[u8]) -> Result<Vec<u8>, JsError> {
+        let program = arr(program)?;
+        let key = super::verifying_key(&arr(seed)?, &program, index);
+        let (vault, _) = super::vault_address(&program, &key);
         let keys: Vec<[u8; 32]> = accounts.chunks_exact(32).map(|c| c.try_into().unwrap()).collect();
-        Ok(super::ix_digest(&arr(program)?, data, &keys).map(|(v, d)| [v, d].concat()).unwrap_or_default())
+        Ok(super::signed_digest(&program, &vault, &key, data, &keys).map(|d| d.to_vec()).unwrap_or_default())
     }
 
     #[wasm_bindgen]
@@ -202,13 +212,23 @@ mod tests {
     use solana_winternitz::{Signature, VerifyingKey};
 
     #[test]
-    fn ix_digest_rebuilds_signed_digest() {
-        let (p, v, r, f) = ([1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]);
-        let sig = [0u8; SIGNATURE_LEN];
-        assert_eq!(ix_digest(&p, &split_data(7, &sig), &[v, r, f]), Some((v, split_digest(&p, &v, 7, &r, &f))));
-        assert_eq!(ix_digest(&p, &close_data(&sig), &[v, r]), Some((v, close_digest(&p, &v, &r))));
-        assert_eq!(ix_digest(&p, &open_data(1, &[0; PUBLIC_KEY_LEN]), &[v, r, f]), None);
-        assert_eq!(ix_digest(&p, &close_data(&sig), &[v]), None);
+    fn signed_digest_counts_only_verified_spends() {
+        let (seed, p, r, f) = ([7u8; 32], [1u8; 32], [3u8; 32], [4u8; 32]);
+        let key = verifying_key(&seed, &p, 0);
+        let (v, _) = vault_address(&p, &key);
+        let split = split_digest(&p, &v, 7, &r, &f);
+        let close = close_digest(&p, &v, &r);
+        let real_split = split_data(7, &sign(&seed, &p, 0, &split));
+        let real_close = close_data(&sign(&seed, &p, 0, &close));
+        assert_eq!(signed_digest(&p, &v, &key, &real_split, &[v, r, f]), Some(split));
+        assert_eq!(signed_digest(&p, &v, &key, &real_close, &[v, r]), Some(close));
+        // A forged entry (garbage signature) must not count.
+        assert_eq!(signed_digest(&p, &v, &key, &close_data(&[0; SIGNATURE_LEN]), &[v, r]), None);
+        // A real signature replayed with a changed recipient does not verify.
+        assert_eq!(signed_digest(&p, &v, &key, &real_close, &[v, f]), None);
+        // Another vault's instruction, or an open, does not count.
+        assert_eq!(signed_digest(&p, &v, &key, &real_close, &[f, r]), None);
+        assert_eq!(signed_digest(&p, &v, &key, &open_data(1, &key), &[v, r, f]), None);
     }
 
     #[test]

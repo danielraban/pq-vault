@@ -198,39 +198,82 @@ fn ledger_add(c: &Ctx, index: u32, digest: &[u8; 32], refund: Option<u32>) -> Re
     Ok(())
 }
 
-/// Digests the vault's key already signed, rebuilt from its on-chain
-/// history (failed transactions included). Catches attempts the local
-/// ledger lost.
-fn signed_on_chain(c: &Ctx, vault: &Address) -> Res<Vec<[u8; 32]>> {
-    use solana_rpc_client_types::config::RpcTransactionConfig;
-    use solana_transaction_status_client_types::UiTransactionEncoding;
-    let mut digests = vec![];
-    for s in c.rpc.get_signatures_for_address(vault)? {
-        let sig = solana_signature::Signature::from_str(&s.signature)?;
-        let tx = c.rpc.get_transaction_with_config(
-            &sig,
-            RpcTransactionConfig {
-                encoding: Some(UiTransactionEncoding::Base64),
-                commitment: Some(CommitmentConfig::confirmed()),
-                max_supported_transaction_version: Some(0),
-            },
+/// History entries read before giving up (fail closed: refuse to sign).
+const MAX_HISTORY: usize = 10_000;
+const FETCH_THREADS: usize = 8;
+
+/// Digests key `index` really signed, rebuilt from its vault's full on-chain
+/// history (failed transactions included). Only spends whose signature
+/// verifies count, so forged history cannot lock a vault. Any history that
+/// cannot be read is an error, never "nothing signed".
+fn signed_on_chain(c: &Ctx, index: u32) -> Res<Vec<[u8; 32]>> {
+    use solana_rpc_client::rpc_client::GetConfirmedSignaturesForAddress2Config;
+    let (vault, _, key) = vault(c, index);
+    let mut sigs = vec![];
+    let mut before = None;
+    loop {
+        let page = c.rpc.get_signatures_for_address_with_config(
+            &vault,
+            GetConfirmedSignaturesForAddress2Config { before, limit: Some(1000), ..Default::default() },
         )?;
-        let tx = tx.transaction.transaction.decode().ok_or("cannot decode transaction")?;
-        let keys = tx.message.static_account_keys();
-        for ix in tx.message.instructions() {
-            if keys.get(ix.program_id_index as usize) != Some(&c.program) {
-                continue;
-            }
-            let accounts: Vec<[u8; 32]> =
-                ix.accounts.iter().filter_map(|&i| keys.get(i as usize)).map(|k| k.to_bytes()).collect();
-            if let Some((v, d)) = core::ix_digest(c.program.as_array(), &ix.data, &accounts)
-                && v == vault.to_bytes()
-            {
-                digests.push(d);
-            }
+        let full = page.len() == 1000;
+        for s in page {
+            sigs.push(solana_signature::Signature::from_str(&s.signature)?);
         }
+        if !full {
+            break;
+        }
+        if sigs.len() >= MAX_HISTORY {
+            return Err(format!("vault {index} has over {MAX_HISTORY} history entries; refusing to sign without reading them all").into());
+        }
+        before = sigs.last().copied();
+    }
+    // Fetch in parallel; every fetch must succeed.
+    let per = sigs.len().div_ceil(FETCH_THREADS).max(1);
+    // Errors cross threads as strings: Box<dyn Error> is not Send.
+    let results: Vec<Result<Vec<[u8; 32]>, String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = sigs
+            .chunks(per)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|sig| verified_in_tx(c, sig, &vault, &key).map_err(|e| format!("{sig}: {e}")))
+                        .collect::<Result<Vec<_>, String>>()
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap().map(|v| v.concat())).collect()
+    });
+    let mut digests = vec![];
+    for r in results {
+        digests.extend(r?);
     }
     Ok(digests)
+}
+
+fn verified_in_tx(c: &Ctx, sig: &solana_signature::Signature, vault: &Address, key: &core::Key) -> Res<Vec<[u8; 32]>> {
+    use solana_rpc_client_types::config::RpcTransactionConfig;
+    use solana_transaction_status_client_types::UiTransactionEncoding;
+    let tx = c.rpc.get_transaction_with_config(
+        sig,
+        RpcTransactionConfig {
+            encoding: Some(UiTransactionEncoding::Base64),
+            commitment: Some(CommitmentConfig::confirmed()),
+            max_supported_transaction_version: Some(0),
+        },
+    )?;
+    let tx = tx.transaction.transaction.decode().ok_or("cannot decode transaction")?;
+    let keys = tx.message.static_account_keys();
+    let mut out = vec![];
+    for ix in tx.message.instructions() {
+        if keys.get(ix.program_id_index as usize) != Some(&c.program) {
+            continue;
+        }
+        let accounts: Vec<[u8; 32]> = ix.accounts.iter().filter_map(|&i| keys.get(i as usize)).map(|k| k.to_bytes()).collect();
+        out.extend(core::signed_digest(c.program.as_array(), vault.as_array(), key, &ix.data, &accounts));
+    }
+    Ok(out)
 }
 
 /// Commit `index` to signing only `digest`. Refuses if the ledger or the
@@ -244,8 +287,7 @@ fn reserve(c: &Ctx, index: u32, digest: &[u8; 32], refund: Option<u32>) -> Res<(
             Err(format!("key {index} already signed a different request; refusing").into())
         };
     }
-    let (addr, ..) = vault(c, index);
-    if signed_on_chain(c, &addr)?.iter().any(|d| d != digest) {
+    if signed_on_chain(c, index)?.iter().any(|d| d != digest) {
         return Err(format!("key {index} signed a different request on-chain; refusing").into());
     }
     ledger_add(c, index, digest, refund)
@@ -254,7 +296,7 @@ fn reserve(c: &Ctx, index: u32, digest: &[u8; 32], refund: Option<u32>) -> Res<(
 /// A key may hold funds only if it never signed: no ledger entry and no
 /// spend in its on-chain history.
 fn unsigned(c: &Ctx, index: u32) -> Res<bool> {
-    Ok(ledger_entry(c, index)?.is_none() && signed_on_chain(c, &vault(c, index).0)?.is_empty())
+    Ok(ledger_entry(c, index)?.is_none() && signed_on_chain(c, index)?.is_empty())
 }
 
 /// First index at or after `from` with no account and no ledger entry.
