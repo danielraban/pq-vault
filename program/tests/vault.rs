@@ -38,7 +38,7 @@ fn env() -> Env {
 
 impl Env {
     fn vault(&self, index: u32) -> (Address, u8, core::Key) {
-        let key = core::verifying_key(&self.seed, index);
+        let key = core::verifying_key(&self.seed, self.program.as_array(), index);
         let (addr, bump) = core::vault_address(self.program.as_array(), &key);
         (Address::new_from_array(addr), bump, key)
     }
@@ -85,7 +85,7 @@ impl Env {
             recipient.as_array(),
             refund.as_array(),
         );
-        let sig = core::sign(&self.seed, index, &digest);
+        let sig = core::sign(&self.seed, self.program.as_array(), index, &digest);
         Instruction {
             program_id: self.program,
             accounts: vec![
@@ -103,7 +103,7 @@ impl Env {
         Instruction {
             program_id: self.program,
             accounts: vec![AccountMeta::new(vault, false), AccountMeta::new(recipient, false)],
-            data: core::close_data(&core::sign(&self.seed, index, &digest)),
+            data: core::close_data(&core::sign(&self.seed, self.program.as_array(), index, &digest)),
         }
     }
 
@@ -131,16 +131,17 @@ fn open_split_close() {
     let split = e.split_ix(0, SOL / 2, SOL / 2, alice, v1);
     let split_cu = e.send(&[split.clone()]).unwrap().compute_units_consumed;
     assert_eq!(e.balance(&alice), SOL / 2);
-    assert_eq!(e.balance(&v1), rent + rent + 2 * SOL - SOL / 2);
-    assert_eq!(e.balance(&v0), 0, "spent vault is closed");
+    assert_eq!(e.balance(&v1), rent + 2 * SOL - SOL / 2);
+    assert_eq!(e.balance(&v0), rent, "spent vault stays as a rent-only tombstone");
+    assert_eq!(e.svm.get_account(&v0).unwrap().data, vec![0u8; 41], "tombstone key is zeroed");
 
     // Replaying the same signature in a new transaction finds no vault.
     assert_eq!(e.send(&[split]).unwrap_err(), custom(1));
 
     let bob = Address::new_unique();
     let close_cu = e.send(&[e.close_ix(1, bob)]).unwrap().compute_units_consumed;
-    assert_eq!(e.balance(&bob), 2 * rent + 2 * SOL - SOL / 2);
-    assert_eq!(e.balance(&v1), 0);
+    assert_eq!(e.balance(&bob), 2 * SOL - SOL / 2);
+    assert_eq!(e.balance(&v1), rent);
 
     println!("CU  open+deposit tx: {open_cu}  split: {split_cu}  close: {close_cu}");
     assert!(open_cu <= MAX_OPEN_CU, "open used {open_cu} CU");
@@ -173,7 +174,7 @@ fn rejects_tampering() {
     let mut ix = e.split_ix(0, 1, 1, alice, v1);
     let (v0, ..) = e.vault(0);
     let digest = core::split_digest(e.program.as_array(), v0.as_array(), 1, alice.as_array(), v1.as_array());
-    ix.data[9..].copy_from_slice(&core::sign(&e.seed, 7, &digest));
+    ix.data[9..].copy_from_slice(&core::sign(&e.seed, e.program.as_array(), 7, &digest));
     assert_eq!(e.send(&[ix]).unwrap_err(), custom(0));
 
     // Refund to a plain address would strand funds.
@@ -189,6 +190,26 @@ fn rejects_tampering() {
     let rent = e.svm.minimum_balance_for_rent_exemption(41);
     assert_eq!(e.balance(&v0), rent + SOL);
     e.send(&[e.close_ix(0, alice)]).unwrap();
+}
+
+/// A closed vault's key is public. Reopening it would let the old
+/// signature verify again, so a tombstone must block `open` for good.
+#[test]
+fn spent_vault_cannot_reopen_or_replay() {
+    let mut e = env();
+    e.open(0, SOL);
+    let (v0, ..) = e.vault(0);
+    let alice = Address::new_unique();
+    let close = e.close_ix(0, alice);
+    e.send(&[close.clone()]).unwrap();
+
+    assert!(e.send(&[e.open_ix(0)]).is_err(), "tombstone must not reopen");
+    // Someone tops up the tombstone; the old close still cannot move it.
+    e.svm.airdrop(&v0, SOL).unwrap();
+    assert_eq!(e.send(&[close]).unwrap_err(), custom(1));
+    // Nor can it be used as a refund target.
+    e.open(1, SOL);
+    assert_eq!(e.send(&[e.split_ix(1, 1, 1, alice, v0)]).unwrap_err(), custom(2));
 }
 
 #[test]

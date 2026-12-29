@@ -12,6 +12,9 @@ import {
   getAddressDecoder,
   getAddressEncoder,
   getBase64Decoder,
+  getBase64Encoder,
+  getCompiledTransactionMessageDecoder,
+  getTransactionDecoder,
   getTransactionEncoder,
   pipe,
   setTransactionMessageFeePayer,
@@ -24,12 +27,21 @@ import {
 import type { Wallet, WalletAccount } from "@wallet-standard/base";
 import { SolanaSignTransaction, type SolanaSignTransactionFeature } from "@solana/wallet-standard-features";
 
-export const CLUSTER = process.env.NEXT_PUBLIC_CLUSTER ?? "devnet";
+/** Each cluster's public RPC, wallet chain id and explorer suffix. A custom
+ * NEXT_PUBLIC_RPC must also be added to connect-src in vercel.json. */
+const CLUSTERS = {
+  devnet: { rpc: "https://api.devnet.solana.com", chain: "solana:devnet", explorer: "?cluster=devnet" },
+  mainnet: { rpc: "https://api.mainnet-beta.solana.com", chain: "solana:mainnet", explorer: "" },
+} as const;
+const clusterName = process.env.NEXT_PUBLIC_CLUSTER ?? "devnet";
+if (!(clusterName in CLUSTERS)) throw new Error(`NEXT_PUBLIC_CLUSTER must be devnet or mainnet, got ${clusterName}`);
+export const CLUSTER = clusterName as keyof typeof CLUSTERS;
+const cluster = CLUSTERS[CLUSTER];
 export const PROGRAM = address(process.env.NEXT_PUBLIC_PROGRAM ?? "4ukQLsjHRwpygSiYqSoHobE9rTC9kokimZV1Wt2ANk5s");
-const RPC_URL = process.env.NEXT_PUBLIC_RPC ?? `https://api.${CLUSTER}.solana.com`;
+const RPC_URL = process.env.NEXT_PUBLIC_RPC ?? cluster.rpc;
 const SYSTEM = address("11111111111111111111111111111111");
 const COMPUTE_BUDGET = address("ComputeBudget111111111111111111111111111111");
-/** Measured on devnet: split 35,523 CU, close 35,417 CU, open 1,395 CU. */
+/** Measured on devnet: split ~35.7k CU, close ~35.1k CU, open 1,395 CU. */
 export const SPEND_CU = 40_000;
 export const OPEN_CU = 6_000;
 
@@ -42,9 +54,17 @@ const bytes = (a: Address) => addrEnc.encode(a) as Uint8Array;
 let ready: Promise<unknown> | undefined;
 export const loadWasm = () => (ready ??= init());
 
-export const explorer = (sig: string) => `https://explorer.solana.com/tx/${sig}?cluster=${CLUSTER}`;
+export const explorer = (sig: string) => `https://explorer.solana.com/tx/${sig}${cluster.explorer}`;
 
+/** `lamports` is what a spend may move: balance above the tombstone rent. */
 export type Vault = { index: number; address: Address; lamports: bigint };
+
+/** Rent a vault keeps forever as a tombstone after it is spent. */
+let rentCache: bigint | undefined;
+export async function vaultRent(): Promise<bigint> {
+  return (rentCache ??= await rpc.getMinimumBalanceForRentExemption(41n).send());
+}
+export const newAccountRent = () => rpc.getMinimumBalanceForRentExemption(0n).send();
 
 /** Vault address for key `index`. Call after `loadWasm()`. */
 export function vaultAddress(seed: Uint8Array, index: number): Address {
@@ -52,36 +72,70 @@ export function vaultAddress(seed: Uint8Array, index: number): Address {
   return addrDec.decode(out.subarray(41, 73));
 }
 
+const MAX_INDEX = 10_000;
+const BATCH = 100;
+
 /**
- * Walk indices from 0. Open vaults are listed. A closed vault and a
- * never-used key look the same as accounts, so address history tells them
- * apart: the first index with no history is where the next vault goes. This
- * needs no local state, so restoring the seed on a new device just works.
+ * Walk indices from 0 in batches of 100 accounts per RPC call. An open vault
+ * holds a key; a spent one is a tombstone (program-owned, zeroed key) that
+ * can never reopen; no account means the key never held funds. The first
+ * index with no account and no ledger entry is where the next vault goes.
+ * Only the seed and current account state are needed, no history, so this
+ * works on any RPC and after restoring the seed on a new device.
  */
-export async function scan(seed: Uint8Array): Promise<{ open: Vault[]; fresh: number }> {
+export async function scan(seed: Uint8Array, reserved: (i: number) => boolean): Promise<{ open: Vault[]; fresh: number }> {
   const open: Vault[] = [];
-  const BATCH = 10;
-  for (let start = 0; ; start += BATCH) {
+  const rent = await vaultRent();
+  for (let start = 0; start < MAX_INDEX; start += BATCH) {
     const addrs = Array.from({ length: BATCH }, (_, i) => vaultAddress(seed, start + i));
     const { value } = await rpc.getMultipleAccounts(addrs, { encoding: "base64" }).send();
     for (let i = 0; i < BATCH; i++) {
       const acct = value[i];
-      if (acct && acct.owner === PROGRAM) {
-        open.push({ index: start + i, address: addrs[i], lamports: acct.lamports });
+      if (!acct) {
+        if (!reserved(start + i)) return { open, fresh: start + i };
         continue;
       }
-      if (!(await used(addrs[i]))) return { open, fresh: start + i };
+      const data = getBase64Encoder().encode(acct.data[0]);
+      if (acct.owner === PROGRAM && data.length === 41 && data.some((b) => b !== 0)) {
+        open.push({ index: start + i, address: addrs[i], lamports: acct.lamports - rent });
+      }
     }
   }
+  throw new Error(`no fresh index below ${MAX_INDEX}`);
 }
 
-async function used(addr: Address): Promise<boolean> {
-  try {
-    return (await rpc.getSignaturesForAddress(addr, { limit: 1 }).send()).length > 0;
-  } catch {
-    return true; // unknown counts as used: never reopen a key we are unsure of
+/**
+ * Digests this vault's key already signed, rebuilt from its on-chain
+ * history (failed transactions included). Catches attempts a lost or
+ * cleared ledger no longer knows about.
+ */
+export async function signedOnChain(vault: Address): Promise<string[]> {
+  const vaultHex = toHex(bytes(vault));
+  const sigs = await rpc.getSignaturesForAddress(vault).send();
+  const out: string[] = [];
+  for (const { signature } of sigs) {
+    const tx = await rpc.getTransaction(signature, { encoding: "base64", maxSupportedTransactionVersion: 0, commitment: "confirmed" }).send();
+    if (!tx) continue;
+    const wire = getBase64Encoder().encode(tx.transaction[0]);
+    const msg = getCompiledTransactionMessageDecoder().decode(getTransactionDecoder().decode(wire).messageBytes);
+    // Legacy and v0 messages carry `instructions`; every vault spend is one of these.
+    if (!("instructions" in msg)) throw new Error(`unsupported message version in ${signature}`);
+    for (const ix of msg.instructions) {
+      if (msg.staticAccounts[ix.programAddressIndex] !== PROGRAM) continue;
+      const keys = new Uint8Array((ix.accountIndices ?? []).flatMap((i: number) => (msg.staticAccounts[i] ? [...bytes(msg.staticAccounts[i])] : [])));
+      const r = wasm.ix_digest(programBytes, (ix.data ?? new Uint8Array()) as Uint8Array, keys);
+      if (r.length === 64 && toHex(r.subarray(0, 32)) === vaultHex) out.push(toHex(r.subarray(32)));
+    }
   }
+  return out;
 }
+
+/** Digest the program will check for this request. */
+export function requestDigest(vault: Address, close: boolean, amount: bigint, to: Address, refund: Address | null): string {
+  return toHex(wasm.request_digest(programBytes, bytes(vault), close, amount, bytes(to), refund ? bytes(refund) : new Uint8Array(32)));
+}
+
+const toHex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
 
 const w = (a: Address) => ({ address: a, role: AccountRole.WRITABLE });
 
@@ -168,7 +222,7 @@ export async function send(wallet: Wallet, account: WalletAccount, cu: number, i
   const tx = getTransactionEncoder().encode(compileTransaction(message)) as Uint8Array;
   const feature = (wallet.features as Partial<SolanaSignTransactionFeature>)[SolanaSignTransaction];
   if (!feature) throw new Error(`${wallet.name} cannot sign Solana transactions`);
-  const [{ signedTransaction }] = await feature.signTransaction({ account, transaction: tx, chain: `solana:${CLUSTER}` });
+  const [{ signedTransaction }] = await feature.signTransaction({ account, transaction: tx, chain: cluster.chain });
   const wire = getBase64Decoder().decode(signedTransaction) as Base64EncodedWireTransaction;
   const signature = await rpc.sendTransaction(wire, { encoding: "base64", preflightCommitment: "confirmed" }).send();
   await confirm(signature);

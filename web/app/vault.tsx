@@ -31,17 +31,22 @@ export function VaultApp() {
   const [fresh, setFresh] = useState(0);
   const [logs, setLogs] = useState<Log[]>([]);
   const [busy, setBusy] = useState(false);
+  const [scanError, setScanError] = useState("");
 
   useEffect(() => {
     chain.loadWasm().then(() => setPhase(store.hasSeed() ? "locked" : "setup"));
   }, []);
 
   const refresh = useCallback(async (s: Uint8Array) => {
-    const r = await chain.scan(s);
-    let next = r.fresh;
-    while (store.reserved(next) !== undefined) next++; // signed but never landed
-    setVaults(r.open);
-    setFresh(next);
+    try {
+      // An index whose key committed to a request but never landed is skipped.
+      const r = await chain.scan(s, (i) => store.reserved(chain.vaultAddress(s, i)) !== undefined);
+      setVaults(r.open);
+      setFresh(r.fresh);
+      setScanError("");
+    } catch (e) {
+      setScanError(`Could not load vaults: ${(e as Error).message}`);
+    }
   }, []);
 
   useEffect(() => {
@@ -75,19 +80,41 @@ export function VaultApp() {
       return chain.send(wallet!.wallet, wallet!.account, chain.OPEN_CU, ixs);
     });
 
-  /** Run a committed spend. Retrying the same spend re-signs identical bytes. */
+  /**
+   * Check a spend fully, then commit the key to it (ledger and chain
+   * history must agree), then sign and send. Nothing is recorded or signed
+   * for a request the program would reject, since a failed transaction
+   * still makes its signature public.
+   */
   const spend = (v: chain.Vault, s: Spend) =>
     run(s.op === "split" ? `send ${s.amount} SOL from vault ${v.index} to ${short(s.to)}` : `close vault ${v.index} to ${short(s.to)}`, async () => {
       const p = payer();
       const to = address(s.to);
-      store.reserve(v.index, JSON.stringify(s));
+      const refundAddr = s.op === "split" ? chain.vaultAddress(seed!, s.refund) : null;
+      const amount = s.op === "split" ? toLamports(s.amount) : v.lamports;
+      if (amount <= 0n) throw new Error("amount must be more than 0");
+      if (amount > v.lamports) throw new Error(`vault ${v.index} holds ${fmt(v.lamports)} SOL`);
+      if (to === v.address || to === refundAddr) throw new Error("recipient cannot be the vault or its refund vault");
+      const { value: toAcct } = await chain.rpc.getAccountInfo(to, { encoding: "base64" }).send();
+      if (toAcct?.executable) throw new Error(`${short(to)} is a program; SOL sent there is lost`);
+      const minNew = await chain.newAccountRent();
+      if (!toAcct && amount < minNew) throw new Error(`${short(to)} is a new account and needs at least ${fmt(minNew)} SOL`);
+
+      const message = JSON.stringify(s);
+      const prior = store.reserved(v.address);
+      if (prior !== undefined && prior !== message) throw new Error("this vault's key already signed a different request");
+      const digest = chain.requestDigest(v.address, s.op === "close", amount, to, refundAddr);
+      if ((await chain.signedOnChain(v.address)).some((d) => d !== digest)) {
+        throw new Error("this vault's key signed a different request on-chain; refusing so it cannot be forged");
+      }
+      store.reserve(v.address, message);
+
       if (s.op === "close") return chain.send(wallet!.wallet, wallet!.account, chain.SPEND_CU, [chain.closeIx(seed!, v.index, to)]);
       // Open the refund vault in its own tx so the spend fits in 1232 bytes.
-      const refundAddr = chain.vaultAddress(seed!, s.refund);
       if (!vaults.some((x) => x.address === refundAddr)) {
         await chain.send(wallet!.wallet, wallet!.account, chain.OPEN_CU, [chain.openIx(seed!, s.refund, p)]);
       }
-      return chain.send(wallet!.wallet, wallet!.account, chain.SPEND_CU, [chain.splitIx(seed!, v.index, toLamports(s.amount), to, s.refund)]);
+      return chain.send(wallet!.wallet, wallet!.account, chain.SPEND_CU, [chain.splitIx(seed!, v.index, amount, to, s.refund)]);
     });
 
   if (phase === "loading") return <p className="muted">Loading…</p>;
@@ -99,7 +126,8 @@ export function VaultApp() {
       <WalletBar wallet={wallet} onConnect={setWallet} />
       <section className="card">
         <h2>Vaults</h2>
-        {vaults.length === 0 && <p className="muted">No open vaults.</p>}
+        {scanError && <p className="err">{scanError}</p>}
+        {vaults.length === 0 && !scanError && <p className="muted">No open vaults.</p>}
         {vaults.map((v) => (
           <VaultRow key={v.address} vault={v} fresh={fresh} payer={wallet?.account.address} busy={busy} onSpend={(s) => spend(v, s)} />
         ))}
@@ -269,7 +297,7 @@ function OpenForm({ index, busy, onOpen }: { index: number; busy: boolean; onOpe
 function VaultRow({ vault, fresh, payer, busy, onSpend }: { vault: chain.Vault; fresh: number; payer?: string; busy: boolean; onSpend: (s: Spend) => void }) {
   const [amount, setAmount] = useState("");
   const [to, setTo] = useState("");
-  const pending = store.reserved(vault.index);
+  const pending = store.reserved(vault.address);
   const target = (to || payer || "") as Address;
   return (
     <div className="vault">

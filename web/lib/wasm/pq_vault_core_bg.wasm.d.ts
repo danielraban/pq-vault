@@ -2,7 +2,9 @@
 /* eslint-disable */
 export const memory: WebAssembly.Memory;
 export const close_data: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
+export const ix_digest: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
 export const open_data: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
+export const request_digest: (a: number, b: number, c: number, d: number, e: number, f: bigint, g: number, h: number, i: number, j: number) => [number, number, number, number];
 export const split_data: (a: number, b: number, c: number, d: number, e: number, f: bigint, g: number, h: number, i: number, j: number) => [number, number, number, number];
 export const vault_for: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
 export const __wbindgen_externrefs: WebAssembly.Table;

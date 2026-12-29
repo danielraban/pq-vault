@@ -10,8 +10,8 @@ This document explains what Quantum Vault is, why it exists, how it works, how f
 | App | https://vault.daniel.london |
 | Source | https://github.com/danielraban/pq-vault (MIT) |
 | Signature scheme | `solana-winternitz` 0.3.0: DKKW25 target-sum Winternitz over Keccak-256 |
-| Spend cost | 35,523 CU (split), 35,417 CU (close), 0.000005 SOL fee |
-| Program size | 10,448 bytes |
+| Spend cost | 35,735 CU (split), 35,138 CU (close), 0.000005 SOL fee |
+| Program size | 14,880 bytes |
 
 ---
 
@@ -73,8 +73,8 @@ The address follows from the key alone, so clients never need to store addresses
 | Tag | Data after the tag | Accounts | Effect |
 |---|---|---|---|
 | 0 `open` | bump (1) ‖ key (41) | payer (signer, writable), vault (writable), system program | Creates the vault PDA, rent-exempt, and stores the key |
-| 1 `split` | amount u64 LE (8) ‖ signature (849) | vault, recipient, refund vault (all writable) | Sends `amount` to recipient, the rest to the refund vault, closes the vault |
-| 2 `close` | signature (849) | vault, recipient (writable) | Sends everything to recipient, closes the vault |
+| 1 `split` | amount u64 LE (8) ‖ signature (849) | vault, recipient, refund vault (all writable) | Sends `amount` to recipient, the rest to the refund vault, leaves a tombstone |
+| 2 `close` | signature (849) | vault, recipient (writable) | Sends everything to recipient, leaves a tombstone |
 
 Deposits are plain System Program transfers to the vault address. The app puts `open` and the deposit in one transaction.
 
@@ -91,7 +91,16 @@ The signature is therefore bound to one program, one vault, one amount and one d
 
 ### Why every spend empties the vault
 
-A key may sign once. So a spend always empties the vault: `split` moves the remainder to a **fresh** vault with a new key, and `close` sends everything out. The program enforces that the refund account is itself a vault (owned by the program, 41 bytes of key). Otherwise a typo could send the change to an address no instruction can ever move again.
+A key may sign once. So a spend always empties the vault: `split` moves the remainder to a **fresh** vault with a new key, and `close` sends everything out. The program enforces that the refund account is itself an open vault. Otherwise a typo could send the change to an address no instruction can ever move again.
+
+### Spent vaults become tombstones
+
+A spend does not delete the vault account. It zeroes the stored key and leaves the account holding exactly its rent-exempt minimum (0.00118 SOL for 41 bytes, read from the Rent sysvar at spend time). That tombstone stays forever, for two reasons:
+
+- **No reopening.** The key is public once its `open` lands. If spending deleted the account, anyone could `open` the same address again, and the old spend signature would verify against it again because nothing in the digest changes. A tombstone is owned by the program, so the System Program refuses to create an account there, and a zeroed key matches no signature. The test `spent_vault_cannot_reopen_or_replay` covers this.
+- **Stateless freshness.** Every address is in one of three states: no account (key never used), open, or tombstone (spent). Clients learn a key's state from the account alone, in batches of 100 per RPC call, with no transaction-history lookups. This works on any RPC, including ones that prune history.
+
+The cost is the locked rent per spend. That price buys the safety above, and it is the only fee the design adds.
 
 ### Opening is grief-proof
 
@@ -99,7 +108,7 @@ A key may sign once. So a spend always empties the vault: `split` moves the rema
 
 ### Other checks
 
-- Vault must be owned by the program with 41-byte data, else error 1 `NotVault`. This also covers replays after a vault closes.
+- Vault must be owned by the program, 41 bytes long, with a non-zero key; else error 1 `NotVault`. This also covers replays against a tombstone.
 - Recipient or refund equal to the vault: error 4 `SameAccount`.
 - Amount greater than the vault balance: error 3 `InsufficientFunds`.
 - Exact instruction lengths, else `InvalidInstructionData`.
@@ -115,10 +124,10 @@ The program is written with **Pinocchio** 0.12: zero-copy account access, `no_st
 |---|---:|---:|---:|
 | `open` | n/a | 1,395 | 1,845 (with deposit and budget) |
 | open + deposit tx | 1,545 | n/a | n/a |
-| `split` | 35,529 | 35,523 | 35,823 |
-| `close` | 35,417 | 35,417 | 35,717 |
+| `split` | 35,733 | 35,735 | 36,035 |
+| `close` | 35,138 | 35,138 | 35,438 |
 
-Winternitz verification alone is about 34,800 CU (the crate's benchmark), so the vault logic costs about 700 CU. For scale: Solana's per-transaction limit is 1,400,000 CU, so a spend uses 2.5% of it.
+Winternitz verification alone is about 34,800 CU (the crate's benchmark), so the vault logic, including the Rent sysvar read and tombstone write, costs about 300 to 900 CU. For scale: Solana's per-transaction limit is 1,400,000 CU, so a spend uses 2.5% of it.
 
 Clients set the CU limit to 40,000 for spends and 6,000 for opens, just above measured use. A tight limit lowers the priority fee paid (priority fees are charged per requested CU) and makes the transaction easier for the scheduler to fit into a block.
 
@@ -128,7 +137,7 @@ Solana transactions are capped at 1,232 bytes. A `split` with both compute-budge
 
 ### Binary and client sizes
 
-- Program: 10,448 bytes on-chain. Rent for the program data account is 0.0274 SOL.
+- Program: 14,880 bytes on-chain (10,448 before tombstones; the Rent sysvar code is most of the difference).
 - WASM signer: 82,846 bytes raw, 32,176 bytes gzipped, content-hashed so the CDN caches it forever.
 - Web app: fully static export (no server). The largest JS chunk is 72 KB gzipped (the framework).
 
@@ -157,20 +166,25 @@ An Anchor version was not built, so no Anchor comparison is claimed. Browser sig
 Real users cannot manage one random key per vault. So every key comes from **one 32-byte seed**:
 
 ```
-key i   = SecretKey::generate(keccak-stream("pq-vault/key"  ‖ seed ‖ i))
-salt i  = keccak-stream("pq-vault/salt" ‖ seed ‖ i ‖ digest)
+key i   = SecretKey::generate(keccak-stream("pq-vault/key/v2"  ‖ program ‖ seed ‖ i))
+salt i  = keccak-stream("pq-vault/salt/v2" ‖ program ‖ seed ‖ i ‖ digest)
 ```
+
+The program ID is part of every key. The same seed therefore gives unrelated keys on devnet, on mainnet and on any redeploy. A key spent on one program can never count as fresh on another.
 
 `keccak-stream` is Keccak-256 in counter mode, used as the CSPRNG callback the crate asks for. Deriving the salt from the seed and digest makes signing **deterministic**: signing the same digest twice gives byte-identical signatures. A retried transaction is therefore always safe, and retries need no extra state. This is the same idea as XMSS's PRF-derived randomness and RFC 6979's deterministic nonces. It is this project's design, not part of the crate, and it falls inside the unaudited scope.
 
 ### Never sign twice
 
-Two layers stop a key from signing two *different* messages:
+A signature becomes public as soon as a transaction carrying it lands, even if that transaction then fails. Three layers stop a key from ever signing two *different* messages:
 
-1. **Ledger.** Before signing, the client records the one message an index may sign (CLI: `~/.pq-vault/ledger`, fsynced; web: `localStorage`). A different message for a used index is refused. The same message is allowed as a safe retry.
-2. **Chain history.** An account that was closed looks the same as one never opened. The difference is history, from `getSignaturesForAddress`. An index counts as **fresh** only if its vault address has never appeared in a transaction and the ledger has no entry for it. Clients put new vaults and change only at fresh indices. If the RPC call fails, the index counts as used. This also works after restoring a seed on a new device with no ledger.
+1. **Check before committing.** Clients refuse a request the program would reject before recording or signing anything: an amount that is zero, unparseable or over the balance; a recipient that is the vault or its refund vault; or a new recipient that would end up below the rent-exempt minimum. A program recipient gets a warning, because SOL sent to a program is lost (this Agave version accepts the credit).
+2. **Ledger.** Before signing, the client records the one request the key may sign. The CLI uses `~/.pq-vault/ledger-<program>`, fsynced, with the refund index. The web uses `localStorage`, keyed by vault address and namespaced per program. A different request is refused, and the same request is allowed as a safe retry. Removing the seed from the browser leaves the ledger in place.
+3. **Chain history.** Before signing for an open vault, clients read its transaction history and rebuild each earlier spend's digest with the shared `ix_digest` function (failed transactions included). If any earlier digest differs from the new request, the client refuses. This covers a ledger lost to a new device or cleared storage.
 
-This rule caught a real bug during the build. The first CLI sent change to index `i+1`. If key `i+1` had been spent before, that would reopen a key whose signature is public. The fix is the freshness check, and devnet shows it working: `open 0` after vault 0 was spent prints "key 0 was used before and must never hold funds again; use 2".
+New vaults and change go only to **fresh** indices: no account at the address and no ledger entry. Topping up an open vault is allowed only while its key has never signed.
+
+Tested on devnet: a spend with too little compute (20,000 CU) landed as a failed transaction with its signature public, and the local ledger had no entry for it. Afterwards the CLI refused a close to a different address ("key 3 signed a different request on-chain; refusing") and refused a top-up ("key 3 is used and must never hold funds again"). It allowed only the identical retry, which then succeeded.
 
 ### Storage
 
@@ -184,8 +198,9 @@ What the design protects against:
 
 - Theft by anyone who can break Ed25519, including a quantum attacker: vault funds move only on a valid WOTS signature.
 - Mempool front-running and redirection: the digest binds amount and destinations.
-- Replay across vaults, programs or after a spend.
+- Replay across vaults, programs or after a spend, including by reopening a spent vault (tombstones).
 - Griefing a vault address before it opens.
+- Signing twice after a lost ledger or a failed transaction (history check).
 
 What it does **not** protect against, stated plainly:
 
@@ -194,22 +209,25 @@ What it does **not** protect against, stated plainly:
 3. **Seed theft.** Anyone with the seed controls every vault. A browser is a weaker place to keep it than an offline machine; a hardware signer would be the real-product answer.
 4. **Fee payer availability.** Spending needs some Ed25519 account to pay fees. If Ed25519 falls entirely, fee payment needs another path. That is a Solana protocol question that no user program can solve.
 5. **Parameter security.** The security level comes from the crate's DKKW25 parameter choices (table in section 2). This project did not analyse those parameters independently.
-6. **Sends to old addresses.** Someone can still send SOL to a closed vault's address with a plain transfer. Those lamports land in a system account that no instruction can move. Clients never show old addresses as deposit targets.
+6. **Sends to tombstones.** Someone can still send SOL to a spent vault's address with a plain transfer. Those lamports sit in the tombstone and no instruction can move them. Clients never show spent addresses as deposit targets.
+7. **Pruned history and the failed-spend check.** The history check in section 6 sees only what the RPC returns. A failed spend older than a pruning RPC keeps would be missed if the local ledger is also gone. Keeping the ledger, which the clients now do, is the main defence.
+8. **A key whose only signed request cannot succeed.** If a failed request can never succeed (for example, it targets a recipient that later becomes invalid), the clients will refuse every other request for that key, so its funds stay put. This is deliberate: a stuck vault is better than a forgeable one.
 
 ## 8. Tests
 
-`cargo test -p pq-vault` runs four LiteSVM tests against the real compiled `.so`:
+`cargo test -p pq-vault` runs five LiteSVM tests against the real compiled `.so`:
 
 | Test | Checks |
 |---|---|
 | `open_split_close` | Open with 2 SOL, split 0.5 SOL out, remainder lands in the next vault, old vault closed, replay rejected (`NotVault`), close the rest. Exact lamport accounting. CU ceilings: open ≤ 6,000, spend ≤ 40,000 |
 | `rejects_tampering` | Amount changed, recipient swapped, one signature byte flipped, signature from another key, refund to a plain address, overdraw, paying the vault to itself. Each gives the exact error code, and the vault stays intact and spendable afterwards |
+| `spent_vault_cannot_reopen_or_replay` | After a close: `open` on the tombstone fails, the old close replayed against a topped-up tombstone fails (`NotVault`), and the tombstone is refused as a refund target (`RefundNotVault`) |
 | `prefunded_address_still_opens` | A 1-lamport griefing deposit does not block `open` |
 | `spend_tx_fits_with_priority_fee` | A split with both compute-budget instructions is ≤ 1,232 bytes (1,179) |
 
 Also run:
 
-- `cargo test -p pq-vault-core` covers deterministic keys, deterministic signatures, verification, rejection of a wrong digest, and a fixed vector.
+- `cargo test -p pq-vault-core` covers deterministic keys, keys that differ per program, deterministic signatures, verification, rejection of a wrong digest, `ix_digest` rebuilding split and close digests, and a fixed vector.
 - `npm test` in `web/` loads the WASM build in Node and checks it produces the **same bytes** as native Rust for the shared vector `web/lib/vector.txt` (vault address, bump and the full 858-byte split instruction).
 
 ## 9. Build log
@@ -246,7 +264,7 @@ docs/       this writeup
 ### Build and test
 
 ```sh
-cargo build-sbf --manifest-path program/Cargo.toml    # 10,448-byte pq_vault.so
+cargo build-sbf --manifest-path program/Cargo.toml    # 14,880-byte pq_vault.so
 cargo test -p pq-vault -p pq-vault-core -- --nocapture
 cd web && npm run wasm && npm test && npm run build
 ```
@@ -283,7 +301,37 @@ Balances matched after each step: the recipient received exactly 0.1 SOL, and va
 - The WASM file is imported next to its JS, so the bundler emits it with a content hash for immutable caching.
 - Security headers in `web/vercel.json`: a Content Security Policy that allows scripts only from self (`'unsafe-inline'` is needed for the static export's inline bootstrap, plus `'wasm-unsafe-eval'`) and network calls only to Solana RPC; `frame-ancestors 'none'`; HSTS; `no-referrer`.
 - Hosted on Vercel as project `pq-vault` (root `web/`, linked to GitHub so every push to `main` deploys), at `vault.daniel.london` (DNS already on Vercel).
-- A browser test restored the CLI's devnet seed, locally and again on the production site. The app found vault 3 with 0.04087035 SOL and next fresh index 4, using only the seed and chain history, which matches the CLI.
+- A browser test restored the CLI's devnet seed, locally and again on the production site, and found the same vaults as the CLI. After the tombstone upgrade it found vaults 0 to 3 spent and next fresh index 4 from account state alone, which matches the CLI.
+
+### Code review and fixes (same day)
+
+A code review of the first version found seven problems. Each one was confirmed against the code and fixed. A further one turned up while testing the fixes. None ever held real funds; the program was devnet-only throughout.
+
+| # | Finding | Fix |
+|---|---|---|
+| 1 | A closed vault could be reopened by anyone (its key is public), and the old spend signature then verified again. Clients also trusted reopened vaults. | Spends leave a tombstone that can never reopen (section 3). Clients classify vaults as fresh, open or spent from account state. |
+| 2 | A spend that landed but failed made its signature public, and a lost or cleared ledger let the key sign a different request. "Use a different seed" deleted the ledger. | The ledger survives seed removal. Clients rebuild earlier spends from chain history with `ix_digest` and allow only an identical retry. Tested on devnet with a deliberately failed spend. |
+| 3 | Keys did not depend on the program, so a key spent on devnet would count as fresh on mainnet. | Program ID in key and salt derivation (`/v2` tags). The ledger is namespaced per program. |
+| 4 | Invalid requests (over the balance, unparseable amount) were recorded and signed before being checked, and the broadcast failure exposed the key. | Clients check amount, balance, recipient and rent before recording anything. |
+| 5 | Freshness depended on an archival RPC keeping full history. | Tombstones make freshness an account-state question. |
+| 6 | The vault scan made one history call per closed vault and could loop forever on RPC errors. | Batched account lookups (100 per call), capped at 10,000 indices, errors shown. |
+| 7 | Mainnet settings could not work: one cluster name had to serve as both the RPC host and the wallet chain ID. | Explicit cluster map (RPC URL, `solana:devnet` / `solana:mainnet`, explorer link), validated at startup. |
+| 8 | Found while testing: a new recipient below the rent-exempt minimum makes the spend fail after signing. | Rent check before committing. |
+
+Devnet after the upgrade (program upgraded in place, transaction `5NWuy8v5X318C4bcbihREP4Ri48fVV7pz71PVWzeMRzkngLom7AjLHHKWxuFUkyUTCoworHgPkw6LDKAdNARMNRa`):
+
+| Step | Result |
+|---|---|
+| open 0 with 0.2 SOL | `4KNhAAQnemS9dTeehGfCGg2icC9sQEzN8ckg6xjt2fuJCD7G8qejvAjrF8bG6Lp6KjuewWpFXkELkEPW8tpV1p1H`, 1,395 CU |
+| split 0.05 SOL to alice, change to vault 1 | `2Hp4zGtdgMXVvDf5YHDNg1bKzJ8YN7CBy14vcAENRMLCX89ejVeR739vRQuTq8MWCtarQrPqLCgjdLfPQycSBijy`, 35,735 CU. Vault 1 held exactly 0.15 SOL spendable; vault 0's rent stayed in its tombstone |
+| reopen spent key 0 | refused by the client; the on-chain `open` is also refused by the program (test) |
+| overdraw, tiny send to a new address | refused before signing |
+| deliberately failed close of vault 3 (20,000 CU limit) | `4xK2Fkp81RbDpK5118ByZqJdShUfcJpRoDbzhfvg9aJjUQenAB4pf5nMxoBDtANvNt59LSEu7aL92QLetwJhQqRd`, `ComputationalBudgetExceeded` |
+| different request for key 3, top-up of key 3 | both refused from chain history, with no ledger entry |
+| identical retry of vault 3's close | `2NwYbwrDfANGAWXV68dvXBvDfxENU4gqzaew9fBrDht4sFhmku1w57rpQZbx3nnJ8Y7sWP9rppSr6bVqSPerMzxw`, succeeded |
+| close vault 1 to alice | `5fuGfSQMdayggJQUDZf2gpsRwfhP6aFYp4n8PmYGFNpGSvKmkHfZonkzuBVKr7BGv1a2bwcWrRBsKm2g5DZiusL2`, 35,138 CU |
+
+One test surprised us: a close to the Memo program *succeeded*, because this Agave version lets programs receive lamports. Clients now warn that SOL sent to a program is lost.
 
 ## 10. Mainnet checklist
 
@@ -293,7 +341,7 @@ Do not skip or reorder these:
 2. Fresh program keypair, kept offline. Deploy with a hardware-wallet upgrade authority.
 3. Run the full devnet test plan against the exact mainnet binary (verifiable build with `solana-verify`).
 4. `solana program set-upgrade-authority <ID> --final`, then check that `solana program show <ID>` shows no authority.
-5. Set `NEXT_PUBLIC_CLUSTER=mainnet-beta`, `NEXT_PUBLIC_PROGRAM`, a paid `NEXT_PUBLIC_RPC`, and add that RPC host to the CSP `connect-src`.
+5. Set `NEXT_PUBLIC_CLUSTER=mainnet`, `NEXT_PUBLIC_PROGRAM`, a paid `NEXT_PUBLIC_RPC`, and add that RPC host to the CSP `connect-src` in `web/vercel.json`. Set `PQ_VAULT_PROGRAM` and `PQ_VAULT_RPC` for the CLI, and update `PROGRAM_ID` in `core/src/lib.rs`.
 6. Test with a small amount first.
 
 ## 11. Run it yourself

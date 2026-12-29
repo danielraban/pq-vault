@@ -4,9 +4,9 @@ A post-quantum SOL vault on Solana. Funds move only with a hash-based
 Winternitz one-time signature ([`solana-winternitz`](https://crates.io/crates/solana-winternitz) 0.3,
 DKKW25 target-sum WOTS over Keccak-256), verified on-chain.
 
-- **Fast:** split 35,523 CU, close 35,417 CU, open 1,395 CU (devnet, measured). 10 KB Pinocchio program.
+- **Fast:** split 35,735 CU, close 35,138 CU, open 1,395 CU (devnet, measured). 15 KB Pinocchio program.
 - **Scales:** one account per vault, no shared state, so Sealevel runs spends in parallel. Static web app, no backend.
-- **Usable:** one seed derives every key; clients refuse to let a key sign twice and find vaults from the seed alone.
+- **Usable:** one seed derives every key; spent vaults become tombstones that can never reopen; clients refuse to let a key sign twice and find vaults from the seed alone.
 
 Devnet program: `4ukQLsjHRwpygSiYqSoHobE9rTC9kokimZV1Wt2ANk5s` · App: https://vault.daniel.london
 
@@ -43,6 +43,7 @@ export PQ_VAULT_PAYER=path/to/devnet-keypair.json
 ./target/release/pq-vault open 0 0.1
 ./target/release/pq-vault split 0 0.02 <ADDRESS>
 ./target/release/pq-vault status
+./target/release/pq-vault close 1 <ADDRESS>
 ```
 
 ## License

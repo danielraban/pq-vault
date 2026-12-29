@@ -3,7 +3,18 @@
 
 export function close_data(seed: Uint8Array | number[], index: number, program: Uint8Array | number[], recipient: Uint8Array | number[]): Uint8Array;
 
+/**
+ * `vault(32) ‖ digest(32)` for a past spend instruction, or empty.
+ * `accounts` is the instruction's account keys, 32 bytes each.
+ */
+export function ix_digest(program: Uint8Array | number[], data: Uint8Array | number[], accounts: Uint8Array | number[]): Uint8Array;
+
 export function open_data(seed: Uint8Array | number[], index: number, program: Uint8Array | number[]): Uint8Array;
+
+/**
+ * Digest of a split/close request, to compare with chain history.
+ */
+export function request_digest(program: Uint8Array | number[], vault: Uint8Array | number[], close: boolean, amount: bigint, recipient: Uint8Array | number[], refund: Uint8Array | number[]): Uint8Array;
 
 export function split_data(seed: Uint8Array | number[], index: number, program: Uint8Array | number[], amount: bigint, recipient: Uint8Array | number[], refund: Uint8Array | number[]): Uint8Array;
 
@@ -17,7 +28,9 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
     readonly close_data: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
+    readonly ix_digest: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
     readonly open_data: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
+    readonly request_digest: (a: number, b: number, c: number, d: number, e: number, f: bigint, g: number, h: number, i: number, j: number) => [number, number, number, number];
     readonly split_data: (a: number, b: number, c: number, d: number, e: number, f: bigint, g: number, h: number, i: number, j: number) => [number, number, number, number];
     readonly vault_for: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly __wbindgen_externrefs: WebAssembly.Table;

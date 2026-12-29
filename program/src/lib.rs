@@ -73,16 +73,38 @@ fn open(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> Prog
 /// checked `is_vault(vault)`.
 #[inline(always)]
 fn verify(vault: &AccountView, digest: &[u8; 32], sig: &[u8]) -> ProgramResult {
-    // SAFETY: no mutable borrow of vault data is live in this instruction.
+    // SAFETY: no mutable borrow of vault data is live at this point.
     let key = VerifyingKey::ref_from_bytes(unsafe { vault.borrow_unchecked() })
         .map_err(|_| err(VaultError::NotVault))?;
     let sig = Signature::ref_from_bytes(sig).map_err(|_| ProgramError::InvalidInstructionData)?;
     key.verify(digest, sig).map_err(|_| err(VaultError::BadSignature))
 }
 
+/// An open vault: ours, 41 bytes, key not zeroed. A spent vault keeps its
+/// account as a tombstone (zeroed key, rent-exempt), so its address can never
+/// be opened again and old signatures can never verify against it.
 #[inline(always)]
 fn is_vault(program_id: &Address, account: &AccountView) -> bool {
-    account.owned_by(program_id) && account.data_len() == PUBLIC_KEY_LEN
+    account.owned_by(program_id)
+        && account.data_len() == PUBLIC_KEY_LEN
+        // SAFETY: no mutable borrow of this account's data is live.
+        && unsafe { account.borrow_unchecked() }.iter().any(|&b| b != 0)
+}
+
+/// Balance above the tombstone's rent: what a spend may move.
+#[inline(always)]
+fn spendable(vault: &AccountView) -> Result<(u64, u64), ProgramError> {
+    use pinocchio::sysvars::{Sysvar, rent::Rent};
+    let keep = Rent::get()?.try_minimum_balance(PUBLIC_KEY_LEN)?;
+    Ok((vault.lamports().saturating_sub(keep), keep))
+}
+
+/// Leave `vault` as a tombstone holding exactly its rent.
+#[inline(always)]
+fn tombstone(vault: &mut AccountView, keep: u64) -> ProgramResult {
+    vault.set_lamports(keep);
+    vault.try_borrow_mut()?.fill(0);
+    Ok(())
 }
 
 fn split(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
@@ -104,7 +126,7 @@ fn split(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> Pro
         return Err(err(VaultError::RefundNotVault));
     }
     let amount = u64::from_le_bytes(data[..8].try_into().unwrap());
-    let total = vault.lamports();
+    let (total, keep) = spendable(vault)?;
     if amount > total {
         return Err(err(VaultError::InsufficientFunds));
     }
@@ -121,8 +143,7 @@ fn split(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> Pro
     // Read each balance just before writing it in case recipient == refund.
     recipient.set_lamports(recipient.lamports() + amount);
     refund.set_lamports(refund.lamports() + (total - amount));
-    vault.set_lamports(0);
-    vault.close()
+    tombstone(vault, keep)
 }
 
 fn close(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
@@ -145,7 +166,7 @@ fn close(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> Pro
     );
     verify(vault, &digest, data)?;
 
-    recipient.set_lamports(recipient.lamports() + vault.lamports());
-    vault.set_lamports(0);
-    vault.close()
+    let (total, keep) = spendable(vault)?;
+    recipient.set_lamports(recipient.lamports() + total);
+    tombstone(vault, keep)
 }

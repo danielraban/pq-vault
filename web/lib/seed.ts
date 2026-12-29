@@ -3,7 +3,8 @@
 // ledger that stops a key from signing two different messages.
 
 const SEED_KEY = "pq-vault/seed";
-const LEDGER_KEY = "pq-vault/ledger";
+// One ledger per program: keys differ per program, and so do commitments.
+const LEDGER_KEY = `pq-vault/ledger/${process.env.NEXT_PUBLIC_PROGRAM ?? "4ukQLsjHRwpygSiYqSoHobE9rTC9kokimZV1Wt2ANk5s"}`;
 const ITERATIONS = 600_000;
 
 const b64 = (b: Uint8Array) => btoa(String.fromCharCode(...b));
@@ -49,27 +50,27 @@ export async function unlockSeed(pass: string): Promise<Uint8Array> {
   }
 }
 
-export const forgetSeed = () => {
-  localStorage.removeItem(SEED_KEY);
-  localStorage.removeItem(LEDGER_KEY);
-};
+/** Removes the encrypted seed. The ledger stays: if the same seed comes
+ * back, its keys must still refuse to sign a second, different request. */
+export const forgetSeed = () => localStorage.removeItem(SEED_KEY);
 
 /**
- * Let key `index` sign only `message`, ever. Recorded before signing. The
- * same message again is a safe retry (signing is deterministic); a
- * different one throws.
+ * Let the key of `vault` sign only `message`, ever. Recorded before
+ * signing. Keyed by vault address, which is unique per seed, program and
+ * index. The same message again is a safe retry (signing is
+ * deterministic); a different one throws.
  */
-export function reserve(index: number, message: string) {
+export function reserve(vault: string, message: string) {
   const ledger: Record<string, string> = JSON.parse(localStorage.getItem(LEDGER_KEY) ?? "{}");
-  const prior = ledger[index];
+  const prior = ledger[vault];
   if (prior !== undefined && prior !== message) {
-    throw new Error(`key ${index} already signed a different request; refusing so it cannot be forged`);
+    throw new Error("this vault's key already signed a different request; refusing so it cannot be forged");
   }
-  ledger[index] = message;
+  ledger[vault] = message;
   localStorage.setItem(LEDGER_KEY, JSON.stringify(ledger));
 }
 
-/** The message key `index` committed to, if any (to resume an interrupted spend). */
-export function reserved(index: number): string | undefined {
-  return JSON.parse(localStorage.getItem(LEDGER_KEY) ?? "{}")[index];
+/** The message a vault's key committed to, if any (to resume an interrupted spend). */
+export function reserved(vault: string): string | undefined {
+  return JSON.parse(localStorage.getItem(LEDGER_KEY) ?? "{}")[vault];
 }

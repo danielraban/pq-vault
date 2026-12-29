@@ -2469,9 +2469,12 @@ dependencies = [
  "solana-keypair",
  "solana-message",
  "solana-rpc-client",
+ "solana-rpc-client-types",
+ "solana-signature",
  "solana-signer",
  "solana-system-interface",
  "solana-transaction",
+ "solana-transaction-status-client-types",
 ]
 
 [[package]]
