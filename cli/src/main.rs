@@ -14,6 +14,8 @@
 //! message ever. Before signing, the CLI checks its ledger and the vault's
 //! on-chain history for an earlier spend; only an identical retry is allowed.
 
+mod attack;
+
 use pq_vault_core::{self as core, VaultState};
 use solana_address::Address;
 use solana_commitment_config::CommitmentConfig;
@@ -30,8 +32,8 @@ use std::{env, fs, path::PathBuf, process::exit, str::FromStr};
 
 const LAMPORTS_PER_SOL: f64 = 1e9;
 /// Measured on devnet: split ~35.7k CU, close ~35.1k CU, open+deposit 1.5k CU.
-const SPEND_CU: u32 = 40_000;
-const OPEN_CU: u32 = 6_000;
+pub(crate) const SPEND_CU: u32 = 40_000;
+pub(crate) const OPEN_CU: u32 = 6_000;
 /// Indices scanned before giving up; far beyond any real wallet.
 const MAX_INDEX: u32 = 10_000;
 const BATCH: u32 = 100;
@@ -40,16 +42,18 @@ const USAGE: &str = "usage:
   pq-vault status
   pq-vault open <index> <sol>
   pq-vault split <index> <sol> <to>
-  pq-vault close <index> <to>";
+  pq-vault close <index> <to>
+  pq-vault attack demo [reuses]   forge a drain of a deliberately reused-key vault (devnet)
+  pq-vault attack brute <bits>    brute-force a truncated hash and extrapolate";
 
-type Res<T> = Result<T, Box<dyn std::error::Error>>;
+pub(crate) type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-struct Ctx {
-    rpc: RpcClient,
-    program: Address,
-    payer: Keypair,
-    home: PathBuf,
-    seed: [u8; 32],
+pub(crate) struct Ctx {
+    pub rpc: RpcClient,
+    pub program: Address,
+    pub payer: Keypair,
+    pub home: PathBuf,
+    pub seed: [u8; 32],
 }
 
 fn main() {
@@ -63,6 +67,9 @@ fn main() {
             ctx().and_then(|c| split(&c, i.parse()?, sol_to_lamports(sol)?, Address::from_str(to)?))
         }
         ["close", i, to] => ctx().and_then(|c| close(&c, i.parse()?, Address::from_str(to)?)),
+        ["attack", "demo"] => ctx().and_then(|c| attack::demo(&c, 4)),
+        ["attack", "demo", k] => ctx().and_then(|c| attack::demo(&c, k.parse()?)),
+        ["attack", "brute", bits] => bits.parse().map_err(Into::into).and_then(attack::brute),
         _ => {
             eprintln!("{USAGE}");
             exit(2)
@@ -80,7 +87,7 @@ fn home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(env::var("HOME").unwrap()).join(".pq-vault"))
 }
 
-fn ctx() -> Res<Ctx> {
+pub(crate) fn ctx() -> Res<Ctx> {
     let rpc = env::var("PQ_VAULT_RPC").unwrap_or_else(|_| "https://api.devnet.solana.com".into());
     let program = env::var("PQ_VAULT_PROGRAM").unwrap_or_else(|_| core::PROGRAM_ID.into());
     let payer = env::var("PQ_VAULT_PAYER")
@@ -143,7 +150,7 @@ fn read_seed(home: &std::path::Path) -> Res<[u8; 32]> {
     Ok(seed)
 }
 
-fn vault(c: &Ctx, index: u32) -> (Address, u8, core::Key) {
+pub(crate) fn vault(c: &Ctx, index: u32) -> (Address, u8, core::Key) {
     let key = core::verifying_key(&c.seed, c.program.as_array(), index);
     let (addr, bump) = core::vault_address(c.program.as_array(), &key);
     (Address::new_from_array(addr), bump, key)
@@ -163,7 +170,7 @@ fn states(c: &Ctx, addrs: &[Address]) -> Res<Vec<(VaultState, u64)>> {
     Ok(out)
 }
 
-fn state(c: &Ctx, index: u32) -> Res<(VaultState, u64)> {
+pub(crate) fn state(c: &Ctx, index: u32) -> Res<(VaultState, u64)> {
     Ok(states(c, &[vault(c, index).0])?.remove(0))
 }
 
@@ -327,7 +334,7 @@ fn unsigned(c: &Ctx, index: u32) -> Res<bool> {
 }
 
 /// First index at or after `from` with no account and no ledger entry.
-fn first_fresh(c: &Ctx, from: u32) -> Res<u32> {
+pub(crate) fn first_fresh(c: &Ctx, from: u32) -> Res<u32> {
     let mut start = from;
     while start < MAX_INDEX {
         let addrs: Vec<Address> = (start..start + BATCH).map(|i| vault(c, i).0).collect();
@@ -373,7 +380,7 @@ fn priority_fee(c: &Ctx, accounts: &[Address]) -> u64 {
     fees.get(fees.len() / 2).copied().unwrap_or(0)
 }
 
-fn send(c: &Ctx, cu: u32, writable: &[Address], ix: Vec<Instruction>) -> Res<()> {
+pub(crate) fn send(c: &Ctx, cu: u32, writable: &[Address], ix: Vec<Instruction>) -> Res<()> {
     let mut ixs = vec![
         ComputeBudgetInstruction::set_compute_unit_limit(cu),
         ComputeBudgetInstruction::set_compute_unit_price(priority_fee(c, writable)),
@@ -399,7 +406,7 @@ fn status(c: &Ctx) -> Res<()> {
     Ok(())
 }
 
-fn open_ix(c: &Ctx, index: u32) -> Instruction {
+pub(crate) fn open_ix(c: &Ctx, index: u32) -> Instruction {
     let (addr, bump, key) = vault(c, index);
     Instruction {
         program_id: c.program,

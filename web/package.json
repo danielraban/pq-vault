@@ -6,7 +6,7 @@
     "node": "24.x"
   },
   "scripts": {
-    "wasm": "cd .. && export PATH=$HOME/.cargo/bin:$PATH && RUSTFLAGS='--cfg getrandom_backend=\"wasm_js\"' cargo build -p pq-vault-core --release --target wasm32-unknown-unknown && wasm-bindgen target/wasm32-unknown-unknown/release/pq_vault_core.wasm --out-dir web/lib/wasm --target web",
+    "wasm": "cd .. && export PATH=$HOME/.cargo/bin:$PATH && RUSTFLAGS='--cfg getrandom_backend=\"wasm_js\"' cargo build -p pq-vault-core -p pq-vault-attack --release --target wasm32-unknown-unknown && wasm-bindgen target/wasm32-unknown-unknown/release/pq_vault_core.wasm --out-dir web/lib/wasm --target web && wasm-bindgen target/wasm32-unknown-unknown/release/pq_vault_attack.wasm --out-dir web/lib/attack --target web",
     "dev": "next dev",
     "build": "next build",
     "lint": "eslint",

@@ -45,8 +45,8 @@ export default function Home() {
             <a href="#app" className="btn primary">
               Open a vault
             </a>
-            <a href="/writeup" className="btn">
-              Read the writeup
+            <a href="/attack" className="btn">
+              Break it yourself
             </a>
           </div>
           <p className="badge">

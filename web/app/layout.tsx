@@ -1,13 +1,12 @@
 import type { Metadata, Viewport } from "next";
 import Link from "next/link";
-import { IBM_Plex_Mono, Space_Grotesk, Unbounded } from "next/font/google";
+import { IBM_Plex_Mono, Space_Grotesk } from "next/font/google";
 import "./globals.css";
 
-// Same families as the ~/coin sites: Space Grotesk body, Plex Mono labels and
-// numbers, Unbounded for display headings only (not preloaded).
+// Restrained, technical type: Space Grotesk for body and headings, IBM Plex
+// Mono for labels and numbers.
 const sans = Space_Grotesk({ subsets: ["latin"], variable: "--font-sans" });
 const mono = IBM_Plex_Mono({ subsets: ["latin"], weight: ["400", "500", "600"], variable: "--font-mono" });
-const display = Unbounded({ subsets: ["latin"], weight: ["500", "700"], variable: "--font-display", preload: false });
 
 const PROGRAM = process.env.NEXT_PUBLIC_PROGRAM ?? "4ukQLsjHRwpygSiYqSoHobE9rTC9kokimZV1Wt2ANk5s";
 const CLUSTER = process.env.NEXT_PUBLIC_CLUSTER ?? "devnet";
@@ -24,6 +23,7 @@ export const viewport: Viewport = { themeColor: "#0a0a0a", width: "device-width"
 const links = [
   { href: "/#how", label: "How it works" },
   { href: "/writeup", label: "Writeup" },
+  { href: "/attack", label: "Break it" },
   { href: "/roadmap", label: "Roadmap" },
   { href: "https://github.com/danielraban/pq-vault", label: "Source" },
   { href: "https://daniel.london", label: "daniel.london" },
@@ -31,7 +31,7 @@ const links = [
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="en" className={`${sans.variable} ${mono.variable} ${display.variable}`}>
+    <html lang="en" className={`${sans.variable} ${mono.variable}`}>
       <body>
         <nav className="top">
           <div className="wrap">
@@ -80,6 +80,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
             </div>
             <div className="foot-links">
               <a href="/writeup">Writeup</a>
+              <a href="/attack">Break it</a>
               <a href="/roadmap">Roadmap</a>
               <a href="https://github.com/danielraban/pq-vault">GitHub</a>
               <a href="https://daniel.london">daniel.london</a>

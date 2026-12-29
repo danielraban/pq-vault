@@ -229,8 +229,66 @@ What it does **not** protect against, stated plainly:
 
 Also run:
 
+- `cargo test -p pq-vault-attack` forges against a key reused several times and asserts the **genuine** `solana-winternitz` verifier accepts it, that one signature resists forgery within a large budget, and that the brute force finds a small preimage. If this crate's reimplementation of the chain walk diverged, the forgery would be rejected and the test would fail.
 - `cargo test -p pq-vault-core` covers deterministic keys, keys that differ per program, deterministic signatures, verification, rejection of a wrong digest, `signed_digest` counting real spends and ignoring forged signatures, changed recipients and other vaults, and a fixed vector.
 - `npm test` in `web/` loads the WASM build in Node and checks it produces the **same bytes** as native Rust for the shared vector `web/lib/vector.txt` (vault address, bump and the full 858-byte split instruction).
+
+## 8a. Attacks you can run
+
+The security claims are demonstrable, not just asserted. The `attack` crate
+(native and WASM) and the `/attack` page run two real attacks; the forgery is
+always checked by the genuine `solana-winternitz` verifier, so nothing is
+trusted on the attack code's word.
+
+### Key-reuse forgery
+
+A one-time signature reveals each of the 36 hash chains at the position of
+that chain's message digit. From `k` signatures by the same key, an attacker
+knows the lowest revealed position per chain and can hash forward. To forge a
+message, search salts until its target-sum digit vector dominates those
+positions, then walk each chain forward. The result verifies.
+
+Measured on an Apple-Silicon core at about 3.5M salts/s (one thread; the
+exact salt count depends on the messages):
+
+| Key reused | Salts to forge (seen) | Time (1 core) |
+|---|---:|---:|
+| 2× | ~3 × 10¹³ | GPU-hours — not run live |
+| 3× | ~5 × 10⁷ to 5 × 10⁸ | seconds to minutes |
+| 4× | ~1 × 10⁶ | ~0.3 s |
+| 5× | ~2 × 10⁶ | ~0.6 s |
+
+A single signature is **not** forgeable at any budget: every target-sum vector
+that dominates the one revealed vector must equal it, so only the same message
+can be signed. This is why the one-time rule is exactly enough, and why the
+clients enforce it (tombstones, ledger, history). On devnet, `pq-vault attack
+demo 4` opened a vault, forged a close to an attacker and the **deployed
+program accepted it**: transaction
+`4aQGDiogSHD8V9UDEKNLGNryULBJDLBhQSH7bhjkchxm4eW1MQJYbRUqE1e3Lh5NudGNVGBMn5cZoZcDu7FmsyFh`
+(Status Ok, 35,142 CU — identical to a legitimate close), draining the vault
+with a signature over a message its key never signed.
+
+### Hash brute force
+
+`pq-vault attack brute <bits>` and the page really invert a truncated
+Keccak-256. At the measured ~4.3M hashes/s on one core:
+
+| Target | Work | Time (1 core) |
+|---|---:|---:|
+| 24-bit preimage | 2²⁴ | ~4 s (demo) |
+| 184-bit chain element (classical) | 2¹⁸⁴ | ~1.8 × 10⁴¹ years |
+| Grover's square root (quantum) | 2⁹² | ~3.6 × 10¹³ years |
+
+The universe is about 1.4 × 10¹⁰ years old. Even Grover's quantum speedup
+leaves element inversion past the heat death of the universe, which is the
+whole point: Shor breaks Ed25519, but nothing breaks the hash.
+
+### Ed25519 exposure
+
+A Solana address is itself an Ed25519 public key, exposed from the first
+lamport (unlike Bitcoin and Ethereum, which hash it until you spend). Shor's
+algorithm recovers the private key from it. This cannot be simulated at any
+useful scale and the page says so; it is arithmetic, not a demo.
 
 ## 9. Build log
 

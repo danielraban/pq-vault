@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 pq-vault-core = { path = "../core" }
+pq-vault-attack = { path = "../attack" }
 solana-address = { version = "2", features = ["decode"] }
 solana-commitment-config = "3"
 solana-compute-budget-interface = "3"

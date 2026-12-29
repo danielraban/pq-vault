@@ -2458,9 +2458,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "pq-vault-attack"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "sha3",
+ "solana-winternitz",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "pq-vault-cli"
 version = "0.1.0"
 dependencies = [
+ "pq-vault-attack",
  "pq-vault-core",
  "solana-address 2.10.0",
  "solana-commitment-config",
