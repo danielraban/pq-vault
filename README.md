@@ -23,13 +23,17 @@ security limits and the mainnet checklist.
 | `interface/` | Instruction tags, PDA seeds, signed digests, shared by program and clients |
 | `core/` | Key derivation, signing, instruction data; native and WASM |
 | `cli/` | `pq-vault` command line client |
-| `sdk/` | TypeScript SDK for browsers and Node, [`@pq-vault/sdk`](sdk/README.md) (not on npm yet) |
+| `sdk/` | TypeScript SDK for browsers and Node, [`@pq-vault/sdk`](https://www.npmjs.com/package/@pq-vault/sdk) (beta) |
 | `web/` | Next.js static app for vault.daniel.london |
 
 ## TypeScript SDK
 
 [`@pq-vault/sdk`](sdk/README.md) opens, sends from and withdraws vaults in browsers and Node 20.18 or later.
-The website runs on it. It is not on npm yet; until the beta is published, build it from this repository.
+The website runs on it. It is an unaudited, devnet-only beta on [npm](https://www.npmjs.com/package/@pq-vault/sdk):
+
+```sh
+npm install @pq-vault/sdk@beta @solana/kit
+```
 
 ```ts
 import { createVaultClient } from "@pq-vault/sdk";

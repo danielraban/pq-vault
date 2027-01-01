@@ -26,7 +26,8 @@ const steps = [
   },
 ];
 
-const example = `import { createVaultClient } from "@pq-vault/sdk";
+const example = `// npm install @pq-vault/sdk@beta @solana/kit
+import { createVaultClient } from "@pq-vault/sdk";
 import { fileLedger, keypairPayer } from "@pq-vault/sdk/node";
 
 const payer = await keypairPayer(keypairBytes);
@@ -139,7 +140,9 @@ export default function Home() {
                 <a href="/sdk" className="btn">
                   Read the SDK docs
                 </a>
-                <span className="muted small">npm beta not published yet</span>
+                <a href="https://www.npmjs.com/package/@pq-vault/sdk" className="btn">
+                  View on npm
+                </a>
               </div>
             </div>
             <figure className="code">

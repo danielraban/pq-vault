@@ -518,6 +518,25 @@ Three problems, all caused by the previous fixes:
 - **The CLI saved history results on disk.** One wrong answer from a bad RPC would have hidden a real signature for good, and the key could then have signed twice. The file is gone; the CLI retries reads for longer instead.
 - **Recovery in the SDK missed high indices.** It looked only at the vaults that `scan()` walks. It now checks the vault itself and searches every index for the change vault.
 
+### Sixth client review (1 January 2027)
+
+Nothing that can steal, double-sign or permanently lock funds. Two findings about the CLI under history spam are **still open**, and need a fix before mainnet:
+
+- The first `split` of a vault reads its failed transactions twice.
+- An interrupted history check starts again from zero. On a weak RPC, heavy spam could keep blocking a CLI spend. A better RPC (`PQ_VAULT_RPC`) is the way around it.
+
+### npm beta (2 January 2027)
+
+[`@pq-vault/sdk` 0.1.0](https://www.npmjs.com/package/@pq-vault/sdk) is published, 111 KB packed. Its checksum (`ac9d8dda86916d1e591ff26ff38a10363b3a7c65`) matches the local build. Installed from npm into an empty project, it opened, sent and withdrew on devnet:
+
+| Step | Transaction |
+|---|---|
+| open vault 0 with 0.005 SOL | `4Y4H2MWUaVCmDkipyRQn8mSAaj8rAPdQVkYjhn2ZsBq7R7rsEDur8YJYVjP2C1STWCzGgZbrxgQ63CxZNnrks9Xx` |
+| send 0.002 SOL, change to vault 1 | `4b8p5vyd4uEoW5XVGuWKDeD729yW5531LySgKkVsM2XHk8JxDGhGcTo1orWmbY6ZQ12PseStarbhPDzegmaNTsRM` |
+| withdraw vault 1 | `2VNK7BbY7KE2SnNVg77PvbJRpWeUW24fbhbiU1abuD8zkTcC1RWSZZ5vwkyqbePomjJ2QiicemTpzD34N5b1WZQJ` |
+
+npm also gave this first release the `latest` tag, so a plain `npm install @pq-vault/sdk` installs the beta too.
+
 ## 10. Mainnet checklist
 
 Do not skip or reorder these:
@@ -528,7 +547,8 @@ Do not skip or reorder these:
 4. `solana program set-upgrade-authority <ID> --final`, then check that `solana program show <ID>` shows no authority.
 5. Set `NEXT_PUBLIC_CLUSTER=mainnet`, `NEXT_PUBLIC_PROGRAM`, a paid `NEXT_PUBLIC_RPC`, and add that RPC host to the CSP `connect-src` in `web/vercel.json`. Set `PQ_VAULT_PROGRAM` and `PQ_VAULT_RPC` for the CLI, and update `PROGRAM_ID` in `core/src/lib.rs`.
 6. Test with a small amount first.
-7. Before and after launch, check that the clients read every transaction format the cluster accepts (section 9). Anyone can block spends from a vault with a format the clients cannot read.
+7. Fix the two open CLI findings from the sixth client review (section 9).
+8. Before and after launch, check that the clients read every transaction format the cluster accepts (section 9). Anyone can block spends from a vault with a format the clients cannot read.
 
 What comes before and after this checklist (wallet end-to-end tests, the audit, XMSS keys, token vaults, an SDK) is on the public roadmap at https://vault.daniel.london/roadmap.
 
