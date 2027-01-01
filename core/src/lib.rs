@@ -114,7 +114,7 @@ pub fn signed_digest(program: &[u8; 32], vault: &[u8; 32], key: &Key, data: &[u8
 /// State of a vault account as fetched from RPC.
 #[derive(Debug, PartialEq, Eq)]
 pub enum VaultState {
-    /// No account: the key never held funds and is fresh.
+    /// Never opened, so the key is fresh.
     Fresh,
     /// Open, holding this key.
     Open,
@@ -128,6 +128,9 @@ pub enum VaultState {
 pub fn vault_state(account: Option<(&[u8; 32], &[u8])>, program: &[u8; 32]) -> VaultState {
     match account {
         None => VaultState::Fresh,
+        // Someone sent SOL to the address before it opened: a plain account of
+        // the system program (address zero). `open` still works on it.
+        Some((owner, [])) if *owner == [0; 32] => VaultState::Fresh,
         Some((owner, data)) if owner == program && data.len() == PUBLIC_KEY_LEN => {
             if data.iter().all(|&b| b == 0) { VaultState::Spent } else { VaultState::Open }
         }
@@ -266,6 +269,16 @@ mod tests {
         // Another vault's instruction, or an open, does not count.
         assert_eq!(signed_digest(&p, &v, &key, &real_close, &[f, r]), None);
         assert_eq!(signed_digest(&p, &v, &key, &open_data(1, &key), &[v, r, f]), None);
+    }
+
+    #[test]
+    fn prefunded_address_is_still_fresh() {
+        let p = [5; 32];
+        assert_eq!(vault_state(None, &p), VaultState::Fresh);
+        assert_eq!(vault_state(Some((&[0; 32], &[])), &p), VaultState::Fresh);
+        assert_eq!(vault_state(Some((&p, &[1; PUBLIC_KEY_LEN])), &p), VaultState::Open);
+        assert_eq!(vault_state(Some((&p, &[0; PUBLIC_KEY_LEN])), &p), VaultState::Spent);
+        assert_eq!(vault_state(Some((&[6; 32], &[])), &p), VaultState::Foreign);
     }
 
     #[test]

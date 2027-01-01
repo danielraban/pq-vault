@@ -28,9 +28,17 @@ use solana_message::Message;
 use solana_rpc_client::rpc_client::RpcClient;
 use solana_signer::Signer;
 use solana_transaction::Transaction;
-use std::io::{Read, Write};
+use solana_transaction_status_client_types::{
+    EncodedTransactionWithStatusMeta, UiInstruction, UiTransactionEncoding, option_serializer::OptionSerializer,
+};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::{env, fs, path::PathBuf, process::exit, str::FromStr};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::exit,
+    str::FromStr,
+};
 
 const LAMPORTS_PER_SOL: f64 = 1e9;
 /// Measured on devnet: split ~35.7k CU, close ~35.1k CU, open+deposit 1.5k CU.
@@ -39,6 +47,8 @@ pub(crate) const OPEN_CU: u32 = 6_000;
 /// Indices scanned before giving up; far beyond any real wallet.
 const MAX_INDEX: u32 = 10_000;
 const BATCH: u32 = 100;
+/// Stop listing after this many unused indices at the end of a batch.
+const GAP: usize = 20;
 const USAGE: &str = "usage:
   pq-vault keygen
   pq-vault backup                 print the seed as 24 words
@@ -204,24 +214,53 @@ fn ledger_path(c: &Ctx) -> PathBuf {
     c.home.join(format!("ledger-{}", c.program))
 }
 
-fn ledger_entry(c: &Ctx, index: u32) -> Res<Option<Entry>> {
-    for line in fs::read_to_string(ledger_path(c)).unwrap_or_default().lines() {
-        let mut parts = line.split(' ');
-        if parts.next().map(str::parse::<u32>).transpose()? == Some(index) {
-            let digest = parts.next().ok_or("corrupt ledger line")?.to_string();
-            let refund = parts.next().filter(|r| *r != "-").map(str::parse).transpose()?;
-            return Ok(Some(Entry { digest, refund }));
-        }
-    }
-    Ok(None)
+/// Every ledger entry, in order. Only a missing file means "nothing signed":
+/// an unreadable or damaged ledger is an error, so the caller will not sign.
+fn read_ledger(path: &Path) -> Res<Vec<(u32, Entry)>> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(format!("ledger {}: {e}; refusing to continue", path.display()).into()),
+    };
+    text.lines()
+        .map(|line| {
+            let bad = || format!("corrupt ledger line in {}: {line:?}", path.display());
+            let (index, digest, refund) = match line.split(' ').collect::<Vec<_>>()[..] {
+                [index, digest, refund] => (index, digest, refund),
+                [index, digest] => (index, digest, "-"), // written before refunds were recorded
+                _ => return Err(bad().into()),
+            };
+            if digest.len() != 64 {
+                return Err(bad().into());
+            }
+            let refund = if refund == "-" { None } else { Some(refund.parse().map_err(|_| bad())?) };
+            Ok((index.parse().map_err(|_| bad())?, Entry { digest: digest.into(), refund }))
+        })
+        .collect()
 }
 
-fn ledger_add(c: &Ctx, index: u32, digest: &[u8; 32], refund: Option<u32>) -> Res<()> {
-    let refund = refund.map_or("-".to_string(), |r| r.to_string());
-    let mut f = fs::OpenOptions::new().append(true).create(true).mode(0o600).open(ledger_path(c))?;
-    writeln!(f, "{index} {} {refund}", hex(digest))?;
-    f.sync_all()?;
-    Ok(())
+fn ledger_entry(c: &Ctx, index: u32) -> Res<Option<Entry>> {
+    Ok(read_ledger(&ledger_path(c))?.into_iter().find(|(i, _)| *i == index).map(|(_, e)| e))
+}
+
+/// Refund indices claimed by splits that have not landed, with the index of
+/// the vault that sends. Nothing else may open or spend them: once such a
+/// refund vault is spent, the split can never succeed and its funds are stuck.
+fn reserved(c: &Ctx) -> Res<Vec<(u32, u32)>> {
+    let claims: Vec<(u32, u32)> =
+        read_ledger(&ledger_path(c))?.into_iter().filter_map(|(from, e)| Some((e.refund?, from))).collect();
+    let senders: Vec<Address> = claims.iter().map(|&(_, from)| vault(c, from).0).collect();
+    let open = states(c, &senders)?;
+    Ok(claims.into_iter().zip(open).filter(|(_, (st, _))| *st == VaultState::Open).map(|(claim, _)| claim).collect())
+}
+
+fn check_not_reserved(c: &Ctx, index: u32) -> Res<()> {
+    match reserved(c)?.iter().find(|&&(refund, from)| refund == index && from != index) {
+        Some((_, from)) => {
+            Err(format!("vault {index} is the refund vault of the pending split from vault {from}; repeat that split first").into())
+        }
+        None => Ok(()),
+    }
 }
 
 const FETCH_THREADS: usize = 4;
@@ -305,7 +344,6 @@ fn signed_on_chain(c: &Ctx, index: u32) -> Res<Vec<[u8; 32]>> {
 
 fn verified_in_tx(c: &Ctx, sig: &solana_signature::Signature, vault: &Address, key: &core::Key) -> Res<Vec<[u8; 32]>> {
     use solana_rpc_client_types::config::RpcTransactionConfig;
-    use solana_transaction_status_client_types::UiTransactionEncoding;
     let tx = retry(|| {
         c.rpc.get_transaction_with_config(
             sig,
@@ -316,15 +354,36 @@ fn verified_in_tx(c: &Ctx, sig: &solana_signature::Signature, vault: &Address, k
             },
         )
     })?;
-    let tx = tx.transaction.transaction.decode().ok_or("cannot decode transaction")?;
-    let keys = tx.message.static_account_keys();
+    signed_in(&tx.transaction, &c.program, vault, key)
+}
+
+/// Digests `key` really signed in one transaction: in its own instructions or
+/// in calls from other programs, with accounts from lookup tables resolved.
+/// Anything the RPC left out is an error, never "nothing signed".
+fn signed_in(tx: &EncodedTransactionWithStatusMeta, program: &Address, vault: &Address, key: &core::Key) -> Res<Vec<[u8; 32]>> {
+    let meta = tx.meta.as_ref().ok_or("no transaction metadata")?;
+    let OptionSerializer::Some(inner) = &meta.inner_instructions else { return Err("no inner instructions recorded".into()) };
+    let message = tx.transaction.decode().ok_or("cannot decode transaction")?.message;
+    let mut keys = message.static_account_keys().to_vec();
+    if let OptionSerializer::Some(loaded) = &meta.loaded_addresses {
+        for a in loaded.writable.iter().chain(&loaded.readonly) {
+            keys.push(Address::from_str(a)?);
+        }
+    }
+    let mut calls: Vec<(u8, Vec<u8>, Vec<u8>)> =
+        message.instructions().iter().map(|ix| (ix.program_id_index, ix.accounts.clone(), ix.data.clone())).collect();
+    for ix in inner.iter().flat_map(|i| &i.instructions) {
+        let UiInstruction::Compiled(ix) = ix else { return Err("unexpected parsed instruction".into()) };
+        calls.push((ix.program_id_index, ix.accounts.clone(), bs58::decode(&ix.data).into_vec()?));
+    }
+    let resolve = |i: u8| keys.get(i as usize).ok_or("cannot resolve an account");
     let mut out = vec![];
-    for ix in tx.message.instructions() {
-        if keys.get(ix.program_id_index as usize) != Some(&c.program) {
+    for (program_index, accounts, data) in calls {
+        if resolve(program_index)? != program {
             continue;
         }
-        let accounts: Vec<[u8; 32]> = ix.accounts.iter().filter_map(|&i| keys.get(i as usize)).map(|k| k.to_bytes()).collect();
-        out.extend(core::signed_digest(c.program.as_array(), vault.as_array(), key, &ix.data, &accounts));
+        let accounts = accounts.into_iter().map(|i| Ok(resolve(i)?.to_bytes())).collect::<Res<Vec<_>>>()?;
+        out.extend(core::signed_digest(program.as_array(), vault.as_array(), key, &data, &accounts));
     }
     Ok(out)
 }
@@ -333,6 +392,10 @@ fn verified_in_tx(c: &Ctx, sig: &solana_signature::Signature, vault: &Address, k
 /// chain shows it signed anything else. Persisted before signing.
 fn reserve(c: &Ctx, index: u32, digest: &[u8; 32], refund: Option<u32>) -> Res<()> {
     let want = hex(digest);
+    // Held until the entry is on disk, so two runs cannot both find the key
+    // unused and commit it to different requests.
+    let mut ledger = fs::OpenOptions::new().append(true).create(true).mode(0o600).open(ledger_path(c))?;
+    ledger.lock()?;
     if let Some(e) = ledger_entry(c, index)? {
         return if e.digest == want {
             Ok(()) // exact retry: same signature, safe
@@ -343,7 +406,12 @@ fn reserve(c: &Ctx, index: u32, digest: &[u8; 32], refund: Option<u32>) -> Res<(
     if signed_on_chain(c, index)?.iter().any(|d| d != digest) {
         return Err(format!("key {index} signed a different request on-chain; refusing").into());
     }
-    ledger_add(c, index, digest, refund)
+    let refund = refund.map_or("-".to_string(), |r| r.to_string());
+    writeln!(ledger, "{index} {want} {refund}")?;
+    ledger.sync_all()?;
+    // A new file is durable only once its directory is synced too.
+    fs::File::open(&c.home)?.sync_all()?;
+    Ok(())
 }
 
 /// A key may hold funds only if it never signed: no ledger entry and no
@@ -352,13 +420,15 @@ fn unsigned(c: &Ctx, index: u32) -> Res<bool> {
     Ok(ledger_entry(c, index)?.is_none() && signed_on_chain(c, index)?.is_empty())
 }
 
-/// First index at or after `from` with no account and no ledger entry.
+/// First index at or after `from` that is unopened, has no ledger entry and
+/// is not claimed by a pending split.
 pub(crate) fn first_fresh(c: &Ctx, from: u32) -> Res<u32> {
+    let reserved = reserved(c)?;
     let mut start = from;
     while start < MAX_INDEX {
         let addrs: Vec<Address> = (start..start + BATCH).map(|i| vault(c, i).0).collect();
         for (i, (st, _)) in (start..).zip(states(c, &addrs)?) {
-            if st == VaultState::Fresh && ledger_entry(c, i)?.is_none() {
+            if st == VaultState::Fresh && !reserved.iter().any(|r| r.0 == i) && ledger_entry(c, i)?.is_none() {
                 return Ok(i);
             }
         }
@@ -415,10 +485,18 @@ pub(crate) fn send(c: &Ctx, cu: u32, writable: &[Address], ix: Vec<Instruction>)
 
 fn status(c: &Ctx) -> Res<()> {
     let fresh = first_fresh(c, 0)?;
-    let addrs: Vec<Address> = (0..fresh).map(|i| vault(c, i).0).collect();
-    for (i, (addr, (st, lamports))) in addrs.iter().zip(states(c, &addrs)?).enumerate() {
-        if st == VaultState::Open {
-            println!("{i:>5}  {addr}  {}", sol(spendable(c, lamports)?));
+    // Pending splits leave unopened gaps, so look past the first fresh index
+    // until the end of a batch is unused.
+    for start in (0..MAX_INDEX).step_by(BATCH as usize) {
+        let addrs: Vec<Address> = (start..start + BATCH).map(|i| vault(c, i).0).collect();
+        let found = states(c, &addrs)?;
+        for ((i, addr), (st, lamports)) in (start..).zip(&addrs).zip(&found) {
+            if *st == VaultState::Open {
+                println!("{i:>5}  {addr}  {}", sol(spendable(c, *lamports)?));
+            }
+        }
+        if found.iter().rev().take(GAP).all(|(st, _)| *st == VaultState::Fresh) {
+            break;
         }
     }
     println!("next fresh index: {fresh}");
@@ -439,6 +517,7 @@ pub(crate) fn open_ix(c: &Ctx, index: u32) -> Instruction {
 }
 
 fn open(c: &Ctx, index: u32, lamports: u64) -> Res<()> {
+    check_not_reserved(c, index)?;
     let (addr, ..) = vault(c, index);
     let mut ixs = vec![];
     match state(c, index)?.0 {
@@ -465,17 +544,22 @@ fn split(c: &Ctx, index: u32, amount: u64, to: Address) -> Res<()> {
     if amount > spendable(c, balance)? {
         return Err(format!("vault {index} holds {}", sol(spendable(c, balance)?)).into());
     }
+    check_not_reserved(c, index)?;
     // A retry reuses the refund vault this index already committed to.
     let refund_index = match ledger_entry(c, index)?.and_then(|e| e.refund) {
         Some(r) => r,
         None => first_fresh(c, index + 1)?,
     };
     let (refund, ..) = vault(c, refund_index);
+    let refund_state = state(c, refund_index)?.0;
+    if !matches!(refund_state, VaultState::Fresh | VaultState::Open) {
+        return Err(format!("refund vault {refund_index} is already spent, so this split can never succeed").into());
+    }
     check_recipient(c, &to, &[from, refund], amount)?;
     let digest = core::split_digest(c.program.as_array(), from.as_array(), amount, to.as_array(), refund.as_array());
     reserve(c, index, &digest, Some(refund_index))?;
     // Open the refund vault in its own tx so the spend fits in 1232 bytes.
-    if state(c, refund_index)?.0 == VaultState::Fresh {
+    if refund_state == VaultState::Fresh {
         send(c, OPEN_CU, &[refund], vec![open_ix(c, refund_index)])?;
     }
     let ix = Instruction {
@@ -498,6 +582,7 @@ fn close(c: &Ctx, index: u32, to: Address) -> Res<()> {
     if st != VaultState::Open {
         return Err(format!("vault {index} is not open").into());
     }
+    check_not_reserved(c, index)?;
     check_recipient(c, &to, &[from], spendable(c, balance)?)?;
     let digest = core::close_digest(c.program.as_array(), from.as_array(), to.as_array());
     reserve(c, index, &digest, None)?;
@@ -507,4 +592,77 @@ fn close(c: &Ctx, index: u32, to: Address) -> Res<()> {
         data: core::close_data(&core::sign(&c.seed, c.program.as_array(), index, &digest)),
     };
     send(c, SPEND_CU, &[from, to], vec![ix])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!("pq-vault-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn only_a_missing_ledger_is_empty() {
+        let dir = scratch("ledger");
+        let path = dir.join("ledger");
+        assert!(read_ledger(&path).unwrap().is_empty());
+        let digest = "ab".repeat(32);
+        fs::write(&path, format!("0 {digest} 1\n3 {digest} -\n4 {digest}\n")).unwrap();
+        let entries = read_ledger(&path).unwrap();
+        assert_eq!(entries.iter().map(|(i, e)| (*i, e.refund)).collect::<Vec<_>>(), [(0, Some(1)), (3, None), (4, None)]);
+        // Truncated by a crash, damaged, or not readable at all.
+        for bad in [format!("0 {}", &digest[..40]), "0".into(), "0 abcd -".into(), format!("x {digest} -"), format!("0 {digest} ?")] {
+            fs::write(&path, bad).unwrap();
+            assert!(read_ledger(&path).is_err());
+        }
+        fs::write(&path, [0xff, 0xfe]).unwrap();
+        assert!(read_ledger(&path).is_err());
+        assert!(read_ledger(&dir).is_err(), "a directory is not an empty ledger");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A failed transaction whose only vault spend is a call from another
+    /// program, to a recipient that comes from a lookup table.
+    #[test]
+    fn history_reads_inner_instructions_and_lookup_tables() {
+        let (seed, program, recipient) = ([7; 32], Address::new_from_array([5; 32]), Address::new_from_array([3; 32]));
+        let key = core::verifying_key(&seed, program.as_array(), 0);
+        let vault = Address::new_from_array(core::vault_address(program.as_array(), &key).0);
+        let digest = core::close_digest(program.as_array(), vault.as_array(), recipient.as_array());
+        let data = core::close_data(&core::sign(&seed, program.as_array(), 0, &digest));
+
+        let payer = Keypair::new();
+        let outer = Instruction {
+            program_id: Address::new_from_array([9; 32]),
+            accounts: vec![AccountMeta::new(vault, false), AccountMeta::new_readonly(program, false)],
+            data: vec![],
+        };
+        let tx = Transaction::new_unsigned(Message::new(&[outer], Some(&payer.pubkey())));
+        let keys = &tx.message.account_keys;
+        let at = |a: &Address| keys.iter().position(|k| k == a).unwrap();
+        let wire = bs58::encode(bincode::serialize(&tx).unwrap()).into_string();
+        let inner = serde_json::json!([{ "index": 0, "instructions": [{
+            "programIdIndex": at(&program), "accounts": [at(&vault), keys.len()],
+            "data": bs58::encode(&data).into_string(), "stackHeight": 2,
+        }] }]);
+        let run = |inner: serde_json::Value, writable: &[String]| {
+            let tx: EncodedTransactionWithStatusMeta = serde_json::from_value(serde_json::json!({
+                "transaction": [wire, "base58"],
+                "meta": {
+                    "err": null, "status": { "Ok": null }, "fee": 0, "preBalances": [], "postBalances": [],
+                    "innerInstructions": inner, "loadedAddresses": { "writable": writable, "readonly": [] },
+                },
+            }))
+            .unwrap();
+            signed_in(&tx, &program, &vault, &key)
+        };
+        assert_eq!(run(inner.clone(), &[recipient.to_string()]).unwrap(), [digest]);
+        assert!(run(inner, &[]).is_err(), "an account that cannot be resolved");
+        assert!(run(serde_json::Value::Null, &[]).is_err(), "no inner instructions recorded");
+        assert!(run(serde_json::json!([]), &[]).unwrap().is_empty());
+    }
 }
