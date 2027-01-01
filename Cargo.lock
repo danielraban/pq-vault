@@ -2498,8 +2498,11 @@ dependencies = [
 name = "pq-vault-cli"
 version = "0.1.0"
 dependencies = [
+ "bincode",
+ "bs58",
  "pq-vault-attack",
  "pq-vault-core",
+ "serde_json",
  "solana-address 2.10.0",
  "solana-commitment-config",
  "solana-compute-budget-interface",
