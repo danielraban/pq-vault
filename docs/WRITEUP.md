@@ -432,7 +432,7 @@ The first browser run found a real bug: the close failed with HTTP 429 from the 
 | send 0.005 SOL, change to vault 1 | `5eBMZAiDMw2zwA4YB4xsX6eKVZqbLJMRHKTxREtLp1JckMDLgK5usyJNgSqc3keLaSbTjXwQztuJ8gJMtoHpH7yD` | 36,033 |
 | close vault 1 | `4Psf6gm7nbtXg9eskW57WpMqyPyiD3KtzwAXcs2ythAvCvReUqjaeT9KwbTPHwtXRHTS1kAYQ5RKgSmzgTViC8rr` | 35,438 |
 
-CI also builds the program with `solana-verify` 0.6.2 in the `solanafoundation/solana-verifiable-build:4.4.2` image and fails if the result differs from the program on devnet.
+CI also builds the program with `solana-verify` 0.6.2 in the `solanafoundation/solana-verifiable-build:4.4.2` image and fails if the result differs from the program on devnet. The first run matched: both hash to `d37212c2f697f221a9201d674ec507b6bca3cbf11d83287764dd9440114ee1d6`, so the macOS-built program already on devnet did not need a redeploy.
 
 ## 10. Mainnet checklist
 
