@@ -66,10 +66,12 @@ What follows from the rule:
 | `send({ index, to, lamports, payer })` | Send; the rest goes to vault `change` |
 | `withdraw({ index, to, payer })` | Send everything |
 | `pending(index)` | The request the key is committed to, if any |
-| `retry({ index, payer })` | Send the pending request again, unchanged |
+| `retry({ index, payer })` | Send the pending request again, unchanged. Also works after a lost ledger, if the request failed on-chain |
 | `address(index)` | Vault address |
 
 Calls that send a transaction also return `signature`, `computeUnits` and `ms`. They run one at a time per client. Two clients that open or send at the same moment can pick the same new vault; one transaction then fails, and you can retry it.
+
+Each transaction pays the recent median priority fee, capped at 0.001 SOL for a spend.
 
 Seed helpers: `newSeed()`, `seedToWords(seed)`, `parseBackup(text)`. Call `await loadSigner()` before the last two.
 

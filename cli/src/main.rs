@@ -311,7 +311,16 @@ fn retry<T, E: std::error::Error + 'static>(mut f: impl FnMut() -> Result<T, E>)
     unreachable!()
 }
 
-/// Digests key `index` really signed, rebuilt from its vault's full on-chain
+/// A request a key really signed, found in chain history.
+struct Signed {
+    digest: [u8; 32],
+    /// Where a split sends its remainder.
+    refund: Option<Address>,
+    /// For messages.
+    what: String,
+}
+
+/// Requests key `index` really signed, rebuilt from its vault's full on-chain
 /// history. Only failed transactions are fetched: a successful spend would
 /// have left a tombstone, so for an open vault a revealed signature can only
 /// sit in a failed one. Dust transfers succeed and cost nothing to skip, so
@@ -319,7 +328,11 @@ fn retry<T, E: std::error::Error + 'static>(mut f: impl FnMut() -> Result<T, E>)
 /// count, so forged entries cannot lock it either. Listed at `confirmed`,
 /// so failures from seconds ago are seen. Unreadable history is an error,
 /// never "nothing signed".
-fn signed_on_chain(c: &Ctx, index: u32) -> Res<Vec<[u8; 32]>> {
+///
+/// Failed transactions found to hold no spend are remembered in a file, so an
+/// interrupted check resumes and history spam only delays a spend. Losing that
+/// file costs time, not safety.
+fn signed_on_chain(c: &Ctx, index: u32) -> Res<Vec<Signed>> {
     use solana_rpc_client::rpc_client::GetConfirmedSignaturesForAddress2Config;
     let (vault, _, key) = vault(c, index);
     let mut sigs = vec![];
@@ -346,31 +359,44 @@ fn signed_on_chain(c: &Ctx, index: u32) -> Res<Vec<[u8; 32]>> {
             break;
         }
     }
+    let path = c.home.join(format!("checked-{}", c.program));
+    let checked = fs::read_to_string(&path).unwrap_or_default();
+    let checked: std::collections::HashSet<&str> = checked.lines().collect();
+    let id = |sig: &solana_signature::Signature| format!("{vault} {sig}");
+    sigs.retain(|sig| !checked.contains(id(sig).as_str()));
+    let log = fs::OpenOptions::new().append(true).create(true).mode(0o600).open(&path).ok();
     // Fetch in parallel; every fetch must succeed.
     let per = sigs.len().div_ceil(FETCH_THREADS).max(1);
     // Errors cross threads as strings: Box<dyn Error> is not Send.
-    let results: Vec<Result<Vec<[u8; 32]>, String>> = std::thread::scope(|scope| {
+    let (log, id) = (&log, &id);
+    let results: Vec<Result<Vec<Signed>, String>> = std::thread::scope(|scope| {
         let handles: Vec<_> = sigs
             .chunks(per)
             .map(|chunk| {
                 scope.spawn(move || {
                     chunk
                         .iter()
-                        .map(|sig| verified_in_tx(c, sig, &vault, &key).map_err(|e| format!("{sig}: {e}")))
+                        .map(|sig| {
+                            let found = verified_in_tx(c, sig, &vault, &key).map_err(|e| format!("{sig}: {e}"))?;
+                            if let (true, Some(mut log)) = (found.is_empty(), log.as_ref()) {
+                                let _ = log.write_all(format!("{}\n", id(sig)).as_bytes());
+                            }
+                            Ok(found)
+                        })
                         .collect::<Result<Vec<_>, String>>()
                 })
             })
             .collect();
-        handles.into_iter().map(|h| h.join().unwrap().map(|v| v.concat())).collect()
+        handles.into_iter().map(|h| h.join().unwrap().map(|v| v.into_iter().flatten().collect())).collect()
     });
-    let mut digests = vec![];
+    let mut signed = vec![];
     for r in results {
-        digests.extend(r?);
+        signed.extend(r?);
     }
-    Ok(digests)
+    Ok(signed)
 }
 
-fn verified_in_tx(c: &Ctx, sig: &solana_signature::Signature, vault: &Address, key: &core::Key) -> Res<Vec<[u8; 32]>> {
+fn verified_in_tx(c: &Ctx, sig: &solana_signature::Signature, vault: &Address, key: &core::Key) -> Res<Vec<Signed>> {
     use solana_rpc_client_types::config::RpcTransactionConfig;
     let tx = retry(|| {
         c.rpc.get_transaction_with_config(
@@ -387,10 +413,10 @@ fn verified_in_tx(c: &Ctx, sig: &solana_signature::Signature, vault: &Address, k
     signed_in(&tx.transaction, &c.program, vault, key)
 }
 
-/// Digests `key` really signed in one transaction: in its own instructions or
+/// Requests `key` really signed in one transaction: in its own instructions or
 /// in calls from other programs, with accounts from lookup tables resolved.
 /// Anything the RPC left out is an error, never "nothing signed".
-fn signed_in(tx: &EncodedTransactionWithStatusMeta, program: &Address, vault: &Address, key: &core::Key) -> Res<Vec<[u8; 32]>> {
+fn signed_in(tx: &EncodedTransactionWithStatusMeta, program: &Address, vault: &Address, key: &core::Key) -> Res<Vec<Signed>> {
     let meta = tx.meta.as_ref().ok_or("no transaction metadata")?;
     let inner = match (&meta.inner_instructions, &meta.compute_units_consumed) {
         (OptionSerializer::Some(inner), _) => inner.as_slice(),
@@ -421,7 +447,16 @@ fn signed_in(tx: &EncodedTransactionWithStatusMeta, program: &Address, vault: &A
             continue;
         }
         let accounts = accounts.into_iter().map(|i| Ok(resolve(i)?.to_bytes())).collect::<Res<Vec<_>>>()?;
-        out.extend(core::signed_digest(program.as_array(), vault.as_array(), key, &data, &accounts));
+        let Some(digest) = core::signed_digest(program.as_array(), vault.as_array(), key, &data, &accounts) else { continue };
+        // Verified, so the layout is known: [1, amount, ...] with accounts
+        // vault, recipient, refund; or [2, ...] with accounts vault, recipient.
+        let to = Address::new_from_array(accounts[1]);
+        out.push(if data[0] == 1 {
+            let amount = u64::from_le_bytes(data[1..9].try_into()?);
+            Signed { digest, refund: Some(Address::new_from_array(accounts[2])), what: format!("split {} to {to}", sol(amount)) }
+        } else {
+            Signed { digest, refund: None, what: format!("close to {to}") }
+        });
     }
     Ok(out)
 }
@@ -437,8 +472,8 @@ fn reserve(c: &Ctx, ledger: &mut fs::File, index: u32, digest: &[u8; 32], refund
     }
     // Checked on a retry too: an entry does not prove that the key signed it,
     // and another client of this seed may have signed something else since.
-    if signed_on_chain(c, index)?.iter().any(|d| d != digest) {
-        return Err(format!("key {index} signed a different request on-chain; refusing").into());
+    if let Some(s) = signed_on_chain(c, index)?.iter().find(|s| s.digest != *digest) {
+        return Err(format!("key {index} signed a different request on-chain: {}; only that can be repeated", s.what).into());
     }
     check_same_file(ledger, &ledger_path(c))?;
     if prior.is_some() {
@@ -481,7 +516,12 @@ fn check_recipient(c: &Ctx, to: &Address, vaults: &[Address], lamports: u64) -> 
     if vaults.contains(to) {
         return Err("recipient cannot be the vault or its refund vault".into());
     }
-    let account = c.rpc.get_account(to).ok();
+    let account = c.rpc.get_account_with_commitment(to, c.rpc.commitment())?.value;
+    if let Some(a) = &account
+        && core::vault_state(Some((a.owner.as_array(), &a.data)), c.program.as_array()) == VaultState::Spent
+    {
+        return Err(format!("{to} is a spent vault; SOL sent there is lost").into());
+    }
     if account.as_ref().is_some_and(|a| a.executable) {
         return Err(format!("{to} is a program; SOL sent there is lost").into());
     }
@@ -496,6 +536,10 @@ fn spendable(c: &Ctx, balance: u64) -> Res<u64> {
     Ok(balance.saturating_sub(c.rpc.get_minimum_balance_for_rent_exemption(41)?))
 }
 
+/// Most the CLI pays per compute unit, in micro-lamports: 0.001 SOL for a
+/// spend. The RPC suggests the price, so it must not be able to drain the payer.
+const MAX_CU_PRICE: u64 = 25_000_000;
+
 /// Median recent priority fee for these accounts, in micro-lamports per CU.
 fn priority_fee(c: &Ctx, accounts: &[Address]) -> u64 {
     let mut fees: Vec<u64> = c
@@ -504,7 +548,7 @@ fn priority_fee(c: &Ctx, accounts: &[Address]) -> u64 {
         .map(|f| f.into_iter().map(|f| f.prioritization_fee).collect())
         .unwrap_or_default();
     fees.sort_unstable();
-    fees.get(fees.len() / 2).copied().unwrap_or(0)
+    fees.get(fees.len() / 2).copied().unwrap_or(0).min(MAX_CU_PRICE)
 }
 
 pub(crate) fn send(c: &Ctx, cu: u32, writable: &[Address], ix: Vec<Instruction>) -> Res<()> {
@@ -588,7 +632,13 @@ fn split(c: &Ctx, index: u32, amount: u64, to: Address) -> Res<()> {
     // A retry reuses the refund vault this index already committed to.
     let refund_index = match ledger_entry(c, index)?.and_then(|e| e.refund) {
         Some(r) => r,
-        None => first_fresh(c, index + 1)?,
+        // The ledger was lost: take the refund vault from the signed split.
+        None => match signed_on_chain(c, index)?.iter().find_map(|s| s.refund) {
+            Some(addr) => (0..MAX_INDEX)
+                .find(|&i| vault(c, i).0 == addr)
+                .ok_or_else(|| format!("key {index} signed a split with unknown refund vault {addr}"))?,
+            None => first_fresh(c, index + 1)?,
+        },
     };
     let (refund, ..) = vault(c, refund_index);
     let refund_state = state(c, refund_index)?.0;
@@ -690,6 +740,10 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    fn digests(found: Res<Vec<Signed>>) -> Res<Vec<[u8; 32]>> {
+        Ok(found?.iter().map(|s| s.digest).collect())
+    }
+
     /// A transaction that fails to load lands with no inner instructions and
     /// 0 compute units. It must not lock the vault, but a real spend in its
     /// own instructions is public and still counts.
@@ -711,7 +765,7 @@ mod tests {
                 },
             }))
             .unwrap();
-            signed_in(&tx, &program, &vault, &key)
+            digests(signed_in(&tx, &program, &vault, &key))
         };
         let missing = Address::new_from_array([9; 32]);
         assert!(run(missing, vec![1], 0.into()).unwrap().is_empty());
@@ -727,11 +781,12 @@ mod tests {
         let (seed, program, recipient) = ([7; 32], Address::new_from_array([5; 32]), Address::new_from_array([3; 32]));
         let key = core::verifying_key(&seed, program.as_array(), 0);
         let vault = Address::new_from_array(core::vault_address(program.as_array(), &key).0);
-        let digest = core::close_digest(program.as_array(), vault.as_array(), recipient.as_array());
+        let (refund, amount) = (Address::new_from_array([4; 32]), 500_000_000);
+        let digest = core::split_digest(program.as_array(), vault.as_array(), amount, recipient.as_array(), refund.as_array());
         let ix = Instruction {
             program_id: program,
-            accounts: vec![AccountMeta::new(vault, false), AccountMeta::new(recipient, false)],
-            data: core::close_data(&core::sign(&seed, program.as_array(), 0, &digest)),
+            accounts: [vault, recipient, refund].map(|a| AccountMeta::new(a, false)).to_vec(),
+            data: core::split_data(amount, &core::sign(&seed, program.as_array(), 0, &digest)),
         };
         let payer = Keypair::new();
         let message = solana_message::v1::Message::try_compile_with_config(&payer.pubkey(), &[ix], Default::default(), Default::default()).unwrap();
@@ -744,7 +799,9 @@ mod tests {
             },
         }))
         .unwrap();
-        assert_eq!(signed_in(&tx, &program, &vault, &key).unwrap(), [digest]);
+        let found = signed_in(&tx, &program, &vault, &key).unwrap();
+        assert_eq!((found.len(), found[0].digest, found[0].refund), (1, digest, Some(refund)));
+        assert_eq!(found[0].what, format!("split 0.500000000 SOL to {recipient}"));
     }
 
     /// A failed transaction whose only vault spend is a call from another
@@ -780,7 +837,7 @@ mod tests {
                 },
             }))
             .unwrap();
-            signed_in(&tx, &program, &vault, &key)
+            digests(signed_in(&tx, &program, &vault, &key))
         };
         assert_eq!(run(inner.clone(), &[recipient.to_string()]).unwrap(), [digest]);
         assert!(run(inner, &[]).is_err(), "an account that cannot be resolved");

@@ -232,7 +232,7 @@ What it does **not** protect against, stated plainly:
 5. **Parameter security.** The security level comes from the crate's DKKW25 parameter choices (table in section 2). This project did not analyse those parameters independently.
 6. **Sends to tombstones.** Someone can still send SOL to a spent vault's address with a plain transfer. Those lamports sit in the tombstone and no instruction can move them. Clients never show spent addresses as deposit targets.
 7. **Pruned history and the failed-spend check.** The history check in section 6 sees only what the RPC returns. A failed spend older than a pruning RPC keeps would be missed if the local ledger is also gone. Keeping the ledger, which the clients now do, is the main defence; on mainnet, use an RPC with full history.
-9. **History spam.** Anyone can add entries to a vault's history. Successful dust transfers are listed but never fetched, at 1,000 per RPC call. Failed transactions are fetched; each costs the attacker a fee and slows the check down, but nothing caps it, so spam can slow a spend and cannot block one or cause a second signature.
+9. **History spam.** Anyone can add entries to a vault's history. Successful dust transfers are listed but never fetched, at 1,000 per RPC call. Failed transactions are fetched; each costs the attacker a fee and slows the check down, but nothing caps it. Clients remember each transaction they have checked (the SDK in memory, the CLI in `~/.pq-vault/checked-<program>`), so an interrupted check resumes and spam can only delay a spend. On a rate-limited RPC that delay can be long: 10,000 failed transactions cost an attacker about 0.05 SOL and need 10,000 reads. Spam can never cause a second signature.
 10. **A signature seen but never landed.** If a spend transaction is seen by an RPC node or leader but never lands, that party holds a valid signature that the chain never shows. If the local ledger is then lost and the owner signs a different request, the observer holds two signatures and can forge. No history check can detect a transaction that never landed, so the ledger is the only protection here. Do not clear browser storage or delete `~/.pq-vault` while a spend may be pending, and before signing on a new device, make sure no spend from that vault is still in flight elsewhere.
 8. **A key whose only signed request cannot succeed.** If a failed request can never succeed (for example, it targets a recipient that later becomes invalid), the clients will refuse every other request for that key, so its funds stay put. This is deliberate: a stuck vault is better than a forgeable one.
 
@@ -499,6 +499,16 @@ A review of those fixes found four more problems, all fixed with regression test
 - **The CLI did not check the chain on a retry.** A ledger entry shows what a key may sign, not what it signed. If another client of the same seed had signed something else since, a CLI retry would have added a second signature. The retry now reads history first. This order has no automated test.
 - **A ledger replaced while a command ran** would have received its entry in the deleted old file. The CLI now checks that the file is still the same one before it signs.
 - **Two processes sending the same request** could get `CHANGE_VAULT_TAKEN`, which says that nothing was signed, although one of them had signed. The SDK now reads the ledger again first: the same request resumes, and a different one gets `KEY_COMMITTED`.
+
+### Fourth client review (1 January 2027)
+
+Five more problems, all fixed. The SDK fixes have regression tests; the matching CLI changes were checked on devnet, except the fee cap and resuming an interrupted check.
+
+- **Wiping the seed could redirect deposits.** The SDK copied the seed with `slice()`, which on a Node `Buffer` shares memory. A backend that cleared its seed after creating the client would have deposited into vaults of the all-zero seed, which anyone can spend. The SDK now makes a real copy.
+- **SOL could be sent to a spent vault,** where nothing can move it. Both clients now refuse that recipient.
+- **A failed split plus a lost ledger locked the vault.** The client chose a new change vault, so even the same request looked different. Both clients now read the signed request from the chain and resume it, and the refusal names the request. On devnet a real split was made to fail (`29kQP75PL3WYczLhFny7FuheS5PTdvM1VN9srssT7F5i6wTFH6XsYcnaG5VUNva3mqVcJ9qgY4dBPCYg5kMddMTt`) and recovered with an empty ledger (`2TwLLRqsoXUKdfKbGirTtR9CaEaZvFbuncBZotNoCb7HA28e63D1NpafSTiqJUcpmq1DHHiiwPSjGGZGjuGLm4KT`). After losing a ledger, resume such a split before spending its change vault.
+- **The RPC could set any priority fee.** It is now capped at 0.001 SOL for a spend.
+- **History spam could block a spend on a rate-limited RPC,** because each attempt started again. Checks now resume (limit 9 in section 7).
 
 ## 10. Mainnet checklist
 
