@@ -92,8 +92,18 @@ export const isOpenVault = (owner: Address, data: { length: number; some(f: (b: 
 
 const FETCH_BATCH = 4;
 
+/** A request a key really signed, found in chain history. */
+export type Signed = { digest: string; to: Address } & ({ op: "close" } | { op: "split"; lamports: string; change: Address });
+/** What each failed transaction of one vault held. Keep it between attempts:
+ * history spam then only delays a spend, as no transaction is read twice. */
+export type History = Map<Signature, Signed[]>;
+
+/** Digests key `index` really signed. See `signedRequests`. */
+export const signedOnChain = async (rpc: VaultRpc, seed: Uint8Array, index: number, program: Address = DEVNET.programId): Promise<string[]> =>
+  (await signedRequests(rpc, seed, index, program)).map((s) => s.digest);
+
 /**
- * Digests key `index` really signed, rebuilt from its vault's full on-chain
+ * Requests key `index` really signed, rebuilt from its vault's full on-chain
  * history. Only failed transactions are fetched: a successful spend would
  * have left a tombstone, so for an open vault a revealed signature can only
  * sit in a failed one. Dust transfers succeed and are skipped, so history
@@ -102,7 +112,7 @@ const FETCH_BATCH = 4;
  * from seconds ago are seen. Unreadable history throws: the caller must
  * refuse to sign.
  */
-export async function signedOnChain(rpc: VaultRpc, seed: Uint8Array, index: number, program: Address = DEVNET.programId): Promise<string[]> {
+export async function signedRequests(rpc: VaultRpc, seed: Uint8Array, index: number, program: Address, history: History = new Map()): Promise<Signed[]> {
   const vault = vaultAddress(seed, index, program);
   const failed: Signature[] = [];
   for (let before: Signature | undefined; ; ) {
@@ -111,19 +121,18 @@ export async function signedOnChain(rpc: VaultRpc, seed: Uint8Array, index: numb
     if (page.length < 1000) break;
     before = page[page.length - 1].signature;
   }
-  const out: string[] = [];
-  for (let i = 0; i < failed.length; i += FETCH_BATCH) {
-    const batch = await Promise.all(failed.slice(i, i + FETCH_BATCH).map((sig) => verifiedInTx(rpc, seed, index, program, sig)));
-    out.push(...batch.flat());
+  const unread = failed.filter((sig) => !history.has(sig));
+  for (let i = 0; i < unread.length; i += FETCH_BATCH) {
+    await Promise.all(unread.slice(i, i + FETCH_BATCH).map(async (sig) => history.set(sig, await verifiedInTx(rpc, seed, index, program, sig))));
   }
-  return out;
+  return failed.flatMap((sig) => history.get(sig)!);
 }
 
 /** Newest transaction format this client reads. If a cluster accepts a newer
  * one, anyone can make a vault's history unreadable with it. */
 const MAX_TX_VERSION = 1;
 
-async function verifiedInTx(rpc: VaultRpc, seed: Uint8Array, index: number, program: Address, signature: Signature): Promise<string[]> {
+async function verifiedInTx(rpc: VaultRpc, seed: Uint8Array, index: number, program: Address, signature: Signature): Promise<Signed[]> {
   const tx = await rpc.getTransaction(signature, { encoding: "base64", maxSupportedTransactionVersion: MAX_TX_VERSION, commitment: "confirmed" }).send();
   if (!tx) throw new VaultError("HISTORY_UNREADABLE", `could not read transaction ${signature}; refusing to sign`);
   const wire = getBase64Encoder().encode(tx.transaction[0]);
@@ -153,12 +162,21 @@ async function verifiedInTx(rpc: VaultRpc, seed: Uint8Array, index: number, prog
       instructions.map((ix) => ({ program: ix.programIdIndex, accounts: ix.accounts, data: getBase58Encoder().encode(ix.data) })),
     ),
   ];
-  const out: string[] = [];
+  const out: Signed[] = [];
   for (const call of calls) {
     if (resolve(call.program) !== program) continue;
     const keys = new Uint8Array(call.accounts.flatMap((i) => [...bytes(resolve(i))]));
     const d = wasm.signed_digest(seed, index, bytes(program), call.data as Uint8Array, keys);
-    if (d.length === 32) out.push(toHex(d));
+    if (d.length !== 32) continue;
+    // Verified, so the layout is known: [1, amount, ...] with accounts vault,
+    // recipient, change; or [2, ...] with accounts vault, recipient.
+    const digest = toHex(d);
+    const to = resolve(call.accounts[1]);
+    if (call.data[0] !== 1) out.push({ digest, op: "close", to });
+    else {
+      const lamports = new DataView(call.data.buffer, call.data.byteOffset).getBigUint64(1, true).toString();
+      out.push({ digest, op: "split", lamports, to, change: resolve(call.accounts[2]) });
+    }
   }
   return out;
 }
@@ -229,13 +247,18 @@ function budget(cu: number, microLamports: bigint): Instruction[] {
   ];
 }
 
+/** Most this client pays per compute unit, in micro-lamports: 0.001 SOL for a
+ * spend. The RPC suggests the price, so it must not be able to drain the payer. */
+const MAX_CU_PRICE = 25_000_000n;
+
 /** Median recent priority fee on these accounts, micro-lamports per CU. */
 async function priorityFee(rpc: VaultRpc, accounts: Address[]): Promise<bigint> {
   try {
     const fees = (await rpc.getRecentPrioritizationFees(accounts).send())
       .map((f) => f.prioritizationFee)
       .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-    return fees[fees.length >> 1] ?? 0n;
+    const median = fees[fees.length >> 1] ?? 0n;
+    return median < MAX_CU_PRICE ? median : MAX_CU_PRICE;
   } catch {
     return 0n;
   }

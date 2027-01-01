@@ -44,6 +44,10 @@ class Chain {
   /** Runs before the history of a vault is listed. */
   onHistory: () => Promise<void> = async () => {};
   costReadable = true;
+  /** Every history read, and how many more may succeed. */
+  reads: Signature[] = [];
+  readsLeft = Infinity;
+  medianFee = 0n;
   meta: object = { innerInstructions: [], loadedAddresses: { writable: [], readonly: [] } };
 
   get(a: Address) {
@@ -100,12 +104,13 @@ class Chain {
       },
       getTransaction: (s: Signature, { maxSupportedTransactionVersion: max }: { maxSupportedTransactionVersion: number }) => {
         const t = this.txs.find((t) => t.signature === s);
-        if (!this.costReadable) throw new Error("HTTP 429");
+        if (!this.costReadable || this.readsLeft-- <= 0) throw new Error("HTTP 429");
+        this.reads.push(s);
         if (t && Number(messageOf(t.wire).version) > max) throw new Error("Transaction version is not supported by the requesting client");
         return t && { transaction: [t.wire, "base64"], meta: { computeUnitsConsumed: 1n, ...this.meta } };
       },
       getLatestBlockhash: () => ({ value: { blockhash: SYSTEM, lastValidBlockHeight: 1n } }),
-      getRecentPrioritizationFees: () => [],
+      getRecentPrioritizationFees: () => [{ prioritizationFee: this.medianFee }],
       sendTransaction: (wire: string) => this.land(wire),
       getSignatureStatuses: ([s]: Signature[]) => ({ value: [{ err: this.txs.find((t) => t.signature === s)!.err, confirmationStatus: "confirmed" }] }),
     };
@@ -315,7 +320,61 @@ test("a string is never accepted as a seed", async () => {
   expect(() => vaultAddress(text, 0)).toThrow(TypeError);
 });
 
+test("wiping the caller's seed does not change the client", async () => {
+  const mine = Buffer.from(seed);
+  const c = await createVaultClient({ seed: mine, ledger: memoryLedger(), rpc: chain.rpc() });
+  const before = c.address(0);
+  mine.fill(0);
+  expect(c.address(0)).toBe(before);
+});
+
+test("the RPC cannot set an unlimited priority fee", async () => {
+  const c = await client();
+  const price = () => new DataView(decode(chain.txs.at(-1)!.wire)[1].data.buffer).getBigUint64(1, true);
+  chain.medianFee = 7n;
+  await c.open({ payer, lamports: SOL });
+  expect(price()).toBe(7n);
+  chain.medianFee = 10n ** 12n;
+  await c.withdraw({ index: 0, to: alice, payer });
+  expect(price()).toBe(25_000_000n);
+});
+
 describe("one signature per key", () => {
+  test("a failed send is recovered from the chain when the ledger is lost", async () => {
+    const c = await client();
+    await c.open({ payer, lamports: SOL });
+    const request = { index: 0, to: alice, lamports: 5000n, payer };
+    chain.fail = failSpends;
+    await expect(c.send(request)).rejects.toEqual(code("TRANSACTION_FAILED"));
+    chain.fail = () => null;
+
+    const restored = await client();
+    await expect(restored.withdraw({ index: 0, to: alice, payer })).rejects.toThrow(`send 0.000005 SOL to ${alice}`);
+    await expect(restored.send({ ...request, lamports: 5001n })).rejects.toEqual(code("KEY_COMMITTED"));
+    await expect(restored.retry({ index: 1, payer })).rejects.toEqual(code("NOTHING_PENDING"));
+    chain.fail = failSpends;
+    await expect(restored.send(request)).rejects.toEqual(code("TRANSACTION_FAILED"));
+    chain.fail = () => null;
+    await (await client()).retry({ index: 0, payer });
+    expect(chain.get(alice).lamports).toBe(5000n);
+    const spends = chain.spends();
+    expect(spends).toHaveLength(3);
+    expect(new Set(spends.map((s) => s.data.toString())).size).toBe(1);
+  });
+
+  test("history spam only delays: an interrupted check resumes", async () => {
+    const c = await client();
+    await c.open({ payer, lamports: SOL });
+    for (let i = 0; i < 10; i++) chain.txs.push({ signature: `spam${i}` as Signature, wire: chain.txs[0].wire, err: "failed", keys: [c.address(0)] });
+    chain.reads = [];
+    chain.readsLeft = 6;
+    await expect(c.withdraw({ index: 0, to: alice, payer })).rejects.toThrow("429");
+    chain.readsLeft = Infinity;
+    await c.withdraw({ index: 0, to: alice, payer });
+    const spam = chain.reads.filter((s) => s.startsWith("spam"));
+    expect(spam).toHaveLength(10);
+  });
+
   test("the ledger blocks a different request before the payer is asked", async () => {
     const ledger = memoryLedger();
     const c = await client(ledger);
@@ -360,9 +419,9 @@ describe("one signature per key", () => {
     await expect(c.withdraw({ index: 0, to: bob, payer })).rejects.toEqual(code("KEY_COMMITTED"));
     // The account cannot be resolved, or nothing was recorded: refuse.
     chain.meta = { innerInstructions };
-    await expect(c.withdraw({ index: 0, to: bob, payer })).rejects.toEqual(code("HISTORY_UNREADABLE"));
+    await expect((await client()).withdraw({ index: 0, to: bob, payer })).rejects.toEqual(code("HISTORY_UNREADABLE"));
     chain.meta = { innerInstructions: null };
-    await expect(c.withdraw({ index: 0, to: bob, payer })).rejects.toEqual(code("HISTORY_UNREADABLE"));
+    await expect((await client()).withdraw({ index: 0, to: bob, payer })).rejects.toEqual(code("HISTORY_UNREADABLE"));
   });
 
   test("a transaction that never ran cannot lock a vault, but its signature counts", async () => {
@@ -464,6 +523,10 @@ test("requests the program would reject are never committed", async () => {
   await expect(send(c.address(0), 5000n)).rejects.toEqual(code("INVALID_RECIPIENT"));
   await expect(send(c.address(2), 5000n)).rejects.toEqual(code("INVALID_RECIPIENT"));
   await expect(send("nope" as Address, 5000n)).rejects.toThrow();
+  chain.accounts.set(alice, { owner: PROGRAM, data: new Uint8Array(41), lamports: RENT, executable: false });
+  await expect(send(alice, 5000n)).rejects.toThrow("spent vault");
+  await expect(c.withdraw({ index: 0, to: alice, payer })).rejects.toEqual(code("INVALID_RECIPIENT"));
+  chain.accounts.delete(alice);
   await expect(send(alice, 5000n, 9)).rejects.toEqual(code("VAULT_NOT_OPEN"));
   await expect(c.retry({ index: 0, payer })).rejects.toEqual(code("NOTHING_PENDING"));
   expect(() => c.address(-1)).toThrow(TypeError);
