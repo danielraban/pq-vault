@@ -382,7 +382,7 @@ Balances matched after each step: the recipient received exactly 0.1 SOL, and va
 
 ### Web app
 
-- Next.js 16.3.5 (same major as daniel.london) with `output: "export"`, React 19.2, `@solana/kit` 8, and Wallet Standard (`@wallet-standard/app`). No wallet-adapter UI kit.
+- Next.js 16.5.3 (same major as daniel.london) with `output: "export"`, React 19.2, `@solana/kit` 8, and Wallet Standard (`@wallet-standard/app`). No wallet-adapter UI kit.
 - The WASM file is imported next to its JS, so the bundler emits it with a content hash for immutable caching.
 - Security headers in `web/vercel.json`: a Content Security Policy that allows scripts only from self (`'unsafe-inline'` is needed for the static export's inline bootstrap, plus `'wasm-unsafe-eval'`) and network calls only to Solana RPC; `frame-ancestors 'none'`; HSTS; `no-referrer`.
 - Hosted on Vercel as project `pq-vault` (root `web/`, linked to GitHub so every push to `main` deploys), at `vault.daniel.london` (DNS already on Vercel).
