@@ -362,6 +362,35 @@ describe("one signature per key", () => {
     expect(new Set(spends.map((s) => s.data.toString())).size).toBe(1);
   });
 
+  test("recovery finds vaults beyond the scanned range", async () => {
+    const ledger = memoryLedger();
+    const c = await client(ledger);
+    for (const i of [200, 201]) chain.accounts.set(c.address(i), { owner: PROGRAM, data: new Uint8Array(41).fill(1), lamports: SOL, executable: false });
+    ledger.map.set(c.address(200), { op: "split", lamports: "5000", to: alice, refund: 201 });
+    chain.fail = failSpends;
+    await expect(c.retry({ index: 200, payer })).rejects.toEqual(code("TRANSACTION_FAILED"));
+    await expect((await client()).retry({ index: 200, payer })).rejects.toEqual(code("TRANSACTION_FAILED"));
+    chain.fail = () => null;
+    expect(await (await client()).send({ index: 200, to: alice, lamports: 5000n, payer })).toMatchObject({ change: 201 });
+  });
+
+  test("a committed send to a vault that was spent since still saves the change", async () => {
+    for (const keepLedger of [true, false]) {
+      const ledger = memoryLedger();
+      const c = await client(ledger);
+      const { index } = await c.open({ payer, lamports: SOL });
+      const { index: target } = await c.open({ payer, lamports: SOL });
+      const to = c.address(target);
+      chain.fail = failSpends;
+      await expect(c.send({ index, to, lamports: 5000n, payer })).rejects.toEqual(code("TRANSACTION_FAILED"));
+      chain.fail = () => null;
+      await c.withdraw({ index: target, to: bob, payer });
+      await (keepLedger ? c : await client()).retry({ index, payer });
+      const { open } = await c.scan();
+      expect(open.at(-1)).toMatchObject({ lamports: SOL - 5000n });
+    }
+  });
+
   test("history spam only delays: an interrupted check resumes", async () => {
     const c = await client();
     await c.open({ payer, lamports: SOL });

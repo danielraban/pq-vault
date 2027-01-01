@@ -292,10 +292,11 @@ fn check_not_reserved(c: &Ctx, index: u32) -> Res<()> {
 }
 
 const FETCH_THREADS: usize = 4;
-const RETRIES: u32 = 6;
+const RETRIES: u32 = 12;
+const MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// Run an RPC call, retrying transient failures (rate limits, timeouts)
-/// with exponential backoff: 0.5 s, 1 s, 2 s, ...
+/// with exponential backoff: 0.5 s, 1 s, 2 s, ... 8 s, for about a minute.
 fn retry<T, E: std::error::Error + 'static>(mut f: impl FnMut() -> Result<T, E>) -> Res<T> {
     let mut wait = std::time::Duration::from_millis(500);
     for attempt in 1.. {
@@ -303,7 +304,7 @@ fn retry<T, E: std::error::Error + 'static>(mut f: impl FnMut() -> Result<T, E>)
             Ok(v) => return Ok(v),
             Err(_) if attempt < RETRIES => {
                 std::thread::sleep(wait);
-                wait *= 2;
+                wait = (wait * 2).min(MAX_WAIT);
             }
             Err(e) => return Err(e.into()),
         }
@@ -329,9 +330,9 @@ struct Signed {
 /// so failures from seconds ago are seen. Unreadable history is an error,
 /// never "nothing signed".
 ///
-/// Failed transactions found to hold no spend are remembered in a file, so an
-/// interrupted check resumes and history spam only delays a spend. Losing that
-/// file costs time, not safety.
+/// Nothing read here is saved: one wrong RPC answer must not hide a signature
+/// from later runs. Each call is retried for a minute instead, so history spam
+/// only delays a spend.
 fn signed_on_chain(c: &Ctx, index: u32) -> Res<Vec<Signed>> {
     use solana_rpc_client::rpc_client::GetConfirmedSignaturesForAddress2Config;
     let (vault, _, key) = vault(c, index);
@@ -359,16 +360,9 @@ fn signed_on_chain(c: &Ctx, index: u32) -> Res<Vec<Signed>> {
             break;
         }
     }
-    let path = c.home.join(format!("checked-{}", c.program));
-    let checked = fs::read_to_string(&path).unwrap_or_default();
-    let checked: std::collections::HashSet<&str> = checked.lines().collect();
-    let id = |sig: &solana_signature::Signature| format!("{vault} {sig}");
-    sigs.retain(|sig| !checked.contains(id(sig).as_str()));
-    let log = fs::OpenOptions::new().append(true).create(true).mode(0o600).open(&path).ok();
     // Fetch in parallel; every fetch must succeed.
     let per = sigs.len().div_ceil(FETCH_THREADS).max(1);
     // Errors cross threads as strings: Box<dyn Error> is not Send.
-    let (log, id) = (&log, &id);
     let results: Vec<Result<Vec<Signed>, String>> = std::thread::scope(|scope| {
         let handles: Vec<_> = sigs
             .chunks(per)
@@ -376,13 +370,7 @@ fn signed_on_chain(c: &Ctx, index: u32) -> Res<Vec<Signed>> {
                 scope.spawn(move || {
                     chunk
                         .iter()
-                        .map(|sig| {
-                            let found = verified_in_tx(c, sig, &vault, &key).map_err(|e| format!("{sig}: {e}"))?;
-                            if let (true, Some(mut log)) = (found.is_empty(), log.as_ref()) {
-                                let _ = log.write_all(format!("{}\n", id(sig)).as_bytes());
-                            }
-                            Ok(found)
-                        })
+                        .map(|sig| verified_in_tx(c, sig, &vault, &key).map_err(|e| format!("{sig}: {e}")))
                         .collect::<Result<Vec<_>, String>>()
                 })
             })
@@ -512,18 +500,22 @@ pub(crate) fn first_fresh(c: &Ctx, from: u32) -> Res<u32> {
 
 /// Recipient must end up rent-exempt, or the transaction fails after the
 /// signature is already public.
-fn check_recipient(c: &Ctx, to: &Address, vaults: &[Address], lamports: u64) -> Res<()> {
+///
+/// `committed` is a split the key is already bound to. It may still go to a
+/// recipient that was spent since: the key can sign nothing else, and refusing
+/// would lock the remainder as well.
+fn check_recipient(c: &Ctx, to: &Address, vaults: &[Address], lamports: u64, committed: bool) -> Res<()> {
     if vaults.contains(to) {
         return Err("recipient cannot be the vault or its refund vault".into());
     }
     let account = c.rpc.get_account_with_commitment(to, c.rpc.commitment())?.value;
-    if let Some(a) = &account
-        && core::vault_state(Some((a.owner.as_array(), &a.data)), c.program.as_array()) == VaultState::Spent
-    {
-        return Err(format!("{to} is a spent vault; SOL sent there is lost").into());
-    }
-    if account.as_ref().is_some_and(|a| a.executable) {
-        return Err(format!("{to} is a program; SOL sent there is lost").into());
+    let state = account.as_ref().map(|a| core::vault_state(Some((a.owner.as_array(), &a.data)), c.program.as_array()));
+    if state == Some(VaultState::Spent) || account.as_ref().is_some_and(|a| a.executable) {
+        let lost = format!("{to} is a program or a spent vault; SOL sent there is lost");
+        if !committed {
+            return Err(lost.into());
+        }
+        eprintln!("warning: {lost}. Repeating this split anyway saves the remainder");
     }
     let min = c.rpc.get_minimum_balance_for_rent_exemption(0)?;
     if account.is_none() && lamports < min {
@@ -630,14 +622,15 @@ fn split(c: &Ctx, index: u32, amount: u64, to: Address) -> Res<()> {
     }
     check_not_reserved(c, index)?;
     // A retry reuses the refund vault this index already committed to.
-    let refund_index = match ledger_entry(c, index)?.and_then(|e| e.refund) {
-        Some(r) => r,
+    let (refund_index, committed) = match ledger_entry(c, index)?.and_then(|e| e.refund) {
+        Some(r) => (r, true),
         // The ledger was lost: take the refund vault from the signed split.
         None => match signed_on_chain(c, index)?.iter().find_map(|s| s.refund) {
             Some(addr) => (0..MAX_INDEX)
                 .find(|&i| vault(c, i).0 == addr)
+                .map(|i| (i, true))
                 .ok_or_else(|| format!("key {index} signed a split with unknown refund vault {addr}"))?,
-            None => first_fresh(c, index + 1)?,
+            None => (first_fresh(c, index + 1)?, false),
         },
     };
     let (refund, ..) = vault(c, refund_index);
@@ -645,7 +638,7 @@ fn split(c: &Ctx, index: u32, amount: u64, to: Address) -> Res<()> {
     if !matches!(refund_state, VaultState::Fresh | VaultState::Open) {
         return Err(format!("refund vault {refund_index} is already spent, so this split can never succeed").into());
     }
-    check_recipient(c, &to, &[from, refund], amount)?;
+    check_recipient(c, &to, &[from, refund], amount, committed)?;
     let digest = core::split_digest(c.program.as_array(), from.as_array(), amount, to.as_array(), refund.as_array());
     reserve(c, &mut ledger, index, &digest, Some(refund_index))?;
     // Open the refund vault in its own tx so the spend fits in 1232 bytes.
@@ -674,7 +667,7 @@ fn close(c: &Ctx, index: u32, to: Address) -> Res<()> {
         return Err(format!("vault {index} is not open").into());
     }
     check_not_reserved(c, index)?;
-    check_recipient(c, &to, &[from], spendable(c, balance)?)?;
+    check_recipient(c, &to, &[from], spendable(c, balance)?, false)?;
     let digest = core::close_digest(c.program.as_array(), from.as_array(), to.as_array());
     reserve(c, &mut ledger, index, &digest, None)?;
     let ix = Instruction {

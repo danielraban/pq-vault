@@ -101,15 +101,18 @@ export async function createVaultClient(options: VaultClientOptions): Promise<Va
     return signedRequests(rpc, seed, index, programId, history);
   };
 
-  /** The request a key signed according to the chain, for a lost ledger.
-   * `addresses` are the surveyed vault addresses, by index. */
-  const recover = async (index: number, addresses: Address[]): Promise<SpendRecord | undefined> => {
+  /** The request an open vault's key signed according to the chain, for a
+   * lost ledger. */
+  const recover = async (index: number): Promise<SpendRecord | undefined> => {
+    const [vault] = await accounts([at(index)]);
+    if (!vault?.open) return undefined;
     const [signed] = await signedBy(index);
     if (!signed) return undefined;
     if (signed.op === "close") return { op: "close", to: signed.to };
-    const refund = addresses.indexOf(signed.change);
-    if (refund < 0) throw committed(index, signed);
-    return { op: "split", lamports: signed.lamports, to: signed.to, refund };
+    for (let refund = 0; refund < MAX_INDEX; refund++) {
+      if (at(refund) === signed.change) return { op: "split", lamports: signed.lamports, to: signed.to, refund };
+    }
+    throw new VaultError("KEY_COMMITTED", `the key of vault ${index} signed a send with unknown change vault ${signed.change}`);
   };
 
   const digestOf = (vault: Address, r: SpendRecord) =>
@@ -138,11 +141,9 @@ export async function createVaultClient(options: VaultClientOptions): Promise<Va
     const open: Vault[] = [];
     const reserved = new Map<number, number>();
     const unopened: number[] = [];
-    const addresses: Address[] = [];
     const rent = await vaultRent();
     for (let start = 0; start < MAX_INDEX; start += BATCH) {
       const addrs = Array.from({ length: BATCH }, (_, i) => at(start + i));
-      addresses.push(...addrs);
       const found = await accounts(addrs);
       for (const [i, acct] of found.entries()) {
         const index = start + i;
@@ -156,7 +157,7 @@ export async function createVaultClient(options: VaultClientOptions): Promise<Va
       }
       if (found.slice(-GAP).some((a) => a?.open || a?.spent)) continue;
       for (const next of unopened) {
-        if (!reserved.has(next) && !(await ledger.get(at(next)))) return { open, next, reserved, addresses };
+        if (!reserved.has(next) && !(await ledger.get(at(next)))) return { open, next, reserved };
       }
     }
     throw new VaultError("NO_FRESH_KEY", `no fresh key below index ${MAX_INDEX}`);
@@ -191,8 +192,6 @@ export async function createVaultClient(options: VaultClientOptions): Promise<Va
     const amount = record.op === "split" ? BigInt(record.lamports) : balance;
     if (amount <= 0n) throw new VaultError("INVALID_AMOUNT", "amount must be more than 0");
     if (amount > balance) throw new VaultError("INSUFFICIENT_FUNDS", `vault ${index} holds ${sol(balance)} SOL`);
-    if (toAcct?.executable) throw new VaultError("RECIPIENT_IS_PROGRAM", `${to} is a program; SOL sent there is lost`);
-    if (toAcct?.spent) throw new VaultError("INVALID_RECIPIENT", `${to} is a spent vault; SOL sent there is lost`);
     if (!toAcct && amount < minNew) {
       throw new VaultError("BELOW_RENT_MINIMUM", `${to} is a new account and needs at least ${sol(minNew)} SOL`);
     }
@@ -209,6 +208,12 @@ export async function createVaultClient(options: VaultClientOptions): Promise<Va
     const signed = await signedBy(index);
     const other = signed.find((s) => s.digest !== digest);
     if (other) throw committed(index, other);
+    // A committed split may still go to a recipient that was spent since: the
+    // key can sign nothing else, and refusing would lock the change as well.
+    if (!(refund && (prior || signed.length))) {
+      if (toAcct?.executable) throw new VaultError("RECIPIENT_IS_PROGRAM", `${to} is a program; SOL sent there is lost`);
+      if (toAcct?.spent) throw new VaultError("INVALID_RECIPIENT", `${to} is a spent vault; SOL sent there is lost`);
+    }
     // Reading history can take seconds. If another process opened the chosen
     // change vault meanwhile, it may also spend it, and then this request could
     // never succeed. Opening and spending take two confirmed transactions, so a
@@ -255,8 +260,8 @@ export async function createVaultClient(options: VaultClientOptions): Promise<Va
       }),
     send: ({ index, to, lamports, payer }) =>
       exclusive(async () => {
-        const { open, next, reserved, addresses } = await survey();
-        const prior = (await ledger.get(at(index))) ?? (open.some((v) => v.index === index) ? await recover(index, addresses) : undefined);
+        const { next, reserved } = await survey();
+        const prior = (await ledger.get(at(index))) ?? (await recover(index));
         const same = prior?.op === "split" && prior.to === to && BigInt(prior.lamports) === lamports;
         if (prior && !same) throw committed(index, prior);
         const change = same ? prior.refund : next;
@@ -266,8 +271,8 @@ export async function createVaultClient(options: VaultClientOptions): Promise<Va
     withdraw: ({ index, to, payer }) => exclusive(async () => spend(index, { op: "close", to }, payer, (await survey()).reserved)),
     retry: ({ index, payer }) =>
       exclusive(async () => {
-        const { reserved, addresses } = await survey();
-        const record = (await ledger.get(at(index))) ?? (await recover(index, addresses));
+        const { reserved } = await survey();
+        const record = (await ledger.get(at(index))) ?? (await recover(index));
         if (!record) throw new VaultError("NOTHING_PENDING", `vault ${index} has no pending request`);
         return spend(index, record, payer, reserved);
       }),
