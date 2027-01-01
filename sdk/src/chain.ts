@@ -128,7 +128,11 @@ async function verifiedInTx(rpc: VaultRpc, seed: Uint8Array, index: number, prog
   if (!("instructions" in msg)) throw new VaultError("HISTORY_UNREADABLE", `unsupported message version in ${signature}; refusing to sign`);
   // A spend can also sit in a call from another program, or name accounts
   // through a lookup table. Without that metadata we cannot tell.
-  const { innerInstructions, loadedAddresses } = tx.meta ?? {};
+  const { loadedAddresses, computeUnitsConsumed } = tx.meta ?? {};
+  // A transaction that failed to load only paid its fee. Every call costs
+  // compute, so 0 units means no program ran and no inner call exists. Anyone
+  // can land one that lists this vault, so it must not count as unreadable.
+  const innerInstructions = tx.meta?.innerInstructions ?? (computeUnitsConsumed === 0n ? [] : null);
   if (!innerInstructions) throw new VaultError("HISTORY_UNREADABLE", `no inner instructions recorded for ${signature}; refusing to sign`);
   const addresses = [...msg.staticAccounts, ...(loadedAddresses?.writable ?? []), ...(loadedAddresses?.readonly ?? [])];
   const resolve = (i: number): Address => {

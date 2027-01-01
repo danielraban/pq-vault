@@ -84,6 +84,7 @@ Checks and failed transactions throw a `VaultError` with a `code`. RPC, wallet a
 | `TRANSACTION_FAILED`, `NOT_CONFIRMED` | Make the same call again, with the same `index` for `open`. `VAULT_SPENT` or `VAULT_ALREADY_OPEN` on the second try means the first one landed |
 | `VAULT_ALREADY_OPEN`, `INVALID_INDEX` | `open` got an index that is not the next one |
 | `CHANGE_VAULT_RESERVED` | Retry the pending send named in the message first |
+| `CHANGE_VAULT_TAKEN` | Another process opened the change vault first. Nothing was signed; send again |
 | `VAULT_SPENT`, `VAULT_NOT_OPEN`, `CHANGE_VAULT_SPENT` | The vault cannot make this spend |
 | `INVALID_AMOUNT`, `INSUFFICIENT_FUNDS`, `BELOW_RENT_MINIMUM` | Change the amount |
 | `INVALID_RECIPIENT`, `RECIPIENT_IS_PROGRAM` | Change the recipient |

@@ -32,6 +32,8 @@ class Chain {
   /** Called with each transaction; return an error to make it land and fail. */
   fail: (data: Uint8Array[]) => unknown = () => null;
   historyReadable = true;
+  /** Runs before the history of a vault is listed. */
+  onHistory: () => Promise<void> = async () => {};
   costReadable = true;
   meta: object = { innerInstructions: [], loadedAddresses: { writable: [], readonly: [] } };
 
@@ -82,7 +84,8 @@ class Chain {
           return x ? { ...x, data: [getBase64Decoder().decode(x.data), "base64"] } : null;
         }),
       }),
-      getSignaturesForAddress: (a: Address) => {
+      getSignaturesForAddress: async (a: Address) => {
+        await this.onHistory();
         if (!this.historyReadable) throw new Error("HTTP 429");
         return this.txs.filter((t) => t.keys.includes(a)).reverse();
       },
@@ -205,6 +208,34 @@ describe("indices", () => {
     expect(await c.scan()).toMatchObject({ open: [{ index: 3 }], next: 4 });
   });
 
+  test("a later vault's pending send keeps an earlier index", async () => {
+    const ledger = memoryLedger();
+    const c = await client(ledger);
+    for (let i = 0; i < 3; i++) await c.open({ payer, lamports: SOL });
+    chain.accounts.delete(c.address(1)); // a gap, as the CLI can leave
+    ledger.map.set(c.address(2), { op: "split", lamports: "5000", to: alice, refund: 1 });
+    expect((await c.scan()).next).toBe(3);
+    await expect(c.open({ index: 1, payer, lamports: SOL })).rejects.toEqual(code("CHANGE_VAULT_RESERVED"));
+  });
+
+  test("a change vault opened by another process is not committed to", async () => {
+    const ledger = memoryLedger();
+    const c = await client(ledger);
+    await c.open({ payer, lamports: SOL });
+    const other = await client(ledger);
+    // The other process opens vault 1 while this one reads history.
+    chain.onHistory = async () => {
+      chain.onHistory = async () => {};
+      await other.open({ payer, lamports: SOL });
+      signed.length = 0;
+    };
+    const request = { index: 0, to: alice, lamports: 5000n, payer };
+    await expect(c.send(request)).rejects.toEqual(code("CHANGE_VAULT_TAKEN"));
+    expect(signed).toEqual([]);
+    expect(ledger.map.size).toBe(0);
+    expect(await c.send(request)).toMatchObject({ change: 2 });
+  });
+
   test("SOL sent to the next address before it opens is not stranded", async () => {
     const c = await client();
     chain.get(c.address(0)).lamports = SOL;
@@ -286,6 +317,23 @@ describe("one signature per key", () => {
     await expect(c.withdraw({ index: 0, to: bob, payer })).rejects.toEqual(code("HISTORY_UNREADABLE"));
     chain.meta = { innerInstructions: null };
     await expect(c.withdraw({ index: 0, to: bob, payer })).rejects.toEqual(code("HISTORY_UNREADABLE"));
+  });
+
+  test("a transaction that never ran cannot lock a vault, but its signature counts", async () => {
+    const c = await client();
+    await c.open({ payer, lamports: SOL });
+    const vault = c.address(0);
+    // What devnet returns for a call to a program that does not exist.
+    const neverRan = { innerInstructions: null, computeUnitsConsumed: 0n, loadedAddresses: { writable: [], readonly: [] } };
+    chain.txs.push({ signature: "spam" as Signature, wire: chain.txs[0].wire, err: "ProgramAccountNotFound", keys: [vault] });
+    chain.fail = failSpends;
+    chain.meta = neverRan;
+    await expect(c.withdraw({ index: 0, to: alice, payer })).rejects.toEqual(code("TRANSACTION_FAILED"));
+    chain.fail = () => null;
+    const restored = await client();
+    await expect(restored.withdraw({ index: 0, to: bob, payer })).rejects.toEqual(code("KEY_COMMITTED"));
+    await restored.withdraw({ index: 0, to: alice, payer });
+    expect(chain.get(alice).lamports).toBe(SOL);
   });
 
   test("unreadable history refuses, and commits nothing", async () => {
