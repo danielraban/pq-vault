@@ -53,6 +53,7 @@ What follows from the rule:
 - A pending send reserves its change vault. Until you retry that send, `open` and spends from that vault throw `CHANGE_VAULT_RESERVED`.
 - `open` signs nothing with a vault key, so the rule does not cover it. Pass `index`, and repeat with the same `index` if a call fails: a vault opens only once, so you cannot deposit twice. Without `index`, every call opens another vault.
 - The `pq-vault` CLI keeps its own ledger in another format. Do not spend from one seed with both.
+- If the recipient of a pending send is a vault that was spent since, a retry still goes through. The amount is lost, but the change is saved.
 - Do not deposit into a vault that has a `pending` request.
 
 ## API
