@@ -10,8 +10,8 @@ export default function Sdk() {
   return (
     <Doc path="sdk/README.md">
       <p className="doc-note">
-        The package is <b>not on npm yet</b>, so the install command below does not work today. Until the beta is published, build it from{" "}
-        <a href="https://github.com/danielraban/pq-vault/tree/main/sdk">the source</a>.
+        Published as a beta on <a href="https://www.npmjs.com/package/@pq-vault/sdk">npm</a>. The code is on{" "}
+        <a href="https://github.com/danielraban/pq-vault/tree/main/sdk">GitHub</a>.
       </p>
     </Doc>
   );
