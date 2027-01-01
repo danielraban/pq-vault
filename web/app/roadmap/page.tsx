@@ -30,8 +30,8 @@ const phases: { id: string; label: string; title: string; items: Item[] }[] = [
       { title: "Wallet end-to-end test", why: "Open, send and withdraw with Phantom, then an automated browser test on devnet.", status: "progress" },
       { title: "Independent security audit", why: "Program, interface and client crates, including key derivation.", status: "planned" },
       { title: "Retry-safe keys (XMSS)", why: "solana-xmss gives 256 signatures per key, so a failed tx never strands a vault.", status: "planned" },
-      { title: "Mnemonic backup", why: "BIP39 words instead of 64 hex characters.", status: "planned" },
-      { title: "Verifiable build and CI smoke test", why: "solana-verify for the binary; a devnet open, split and close on every push.", status: "planned" },
+      { title: "Mnemonic backup", why: "24 BIP39 words instead of 64 hex characters.", status: "done" },
+      { title: "Verifiable build and CI smoke test", why: "solana-verify for the binary; a devnet open, split and close on every push.", status: "progress" },
     ],
   },
   {
