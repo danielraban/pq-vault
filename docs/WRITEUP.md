@@ -179,10 +179,10 @@ The program ID is part of every key. The same seed therefore gives unrelated key
 A signature becomes public as soon as a transaction carrying it lands, even if that transaction then fails. Three layers stop a key from ever signing two *different* messages:
 
 1. **Check before committing.** Clients refuse a request the program would reject before recording or signing anything: an amount that is zero, unparseable or over the balance; a recipient that is the vault or its refund vault; or a new recipient that would end up below the rent-exempt minimum. A program recipient gets a warning, because SOL sent to a program is lost (this Agave version accepts the credit).
-2. **Ledger.** Before signing, the client records the one request the key may sign. The CLI uses `~/.pq-vault/ledger-<program>`, fsynced, with the refund index. The web uses `localStorage`, keyed by vault address and namespaced per program. A different request is refused, and the same request is allowed as a safe retry. Removing the seed from the browser leaves the ledger in place.
+2. **Ledger.** Before signing, the client records the one request the key may sign. The CLI uses `~/.pq-vault/ledger-<program>`, with the refund index. It locks the file while it checks and appends, then syncs the file and its directory. Only a missing ledger counts as empty; one that is unreadable or damaged stops the command. The web uses `localStorage`, keyed by vault address and namespaced per program. A different request is refused, and the same request is allowed as a safe retry. Removing the seed from the browser leaves the ledger in place.
 3. **Chain history.** Before signing for an open vault, clients list its **entire** transaction history at `confirmed` commitment, 1,000 entries per call, so a failure from a second ago is included. They fetch only the **failed** transactions. A successful spend would already have turned the vault into a tombstone, so for an open vault a revealed signature can only sit in a failed transaction. The shared `signed_digest` function rebuilds each earlier spend's digest and counts it **only if its WOTS signature verifies** against the vault's key. If any verified earlier digest differs from the new request, the client refuses. RPC calls retry with backoff on rate limits (in the web app this covers every call, in the RPC transport); history that still cannot be read means refuse, never "nothing signed". This covers a ledger lost to a new device or cleared storage. Forged entries cannot lock a vault because they do not verify, and dust transfers cannot because they are never fetched.
 
-New vaults and change go only to **fresh** indices: no account at the address and no ledger entry. Topping up an open vault is allowed only while its key has never signed.
+New vaults and change go only to **fresh** indices: no program account at the address, no ledger entry, and not reserved as the change vault of a pending split. Topping up an open vault is allowed only while its key has never signed.
 
 Tested on devnet: a spend with too little compute (20,000 CU) landed as a failed transaction with its signature public, and the local ledger had no entry for it. Afterwards the CLI refused a close to a different address ("key 3 signed a different request on-chain; refusing") and refused a top-up ("key 3 is used and must never hold funds again"). It allowed only the identical retry, which then succeeded.
 
@@ -252,6 +252,7 @@ Also run:
 
 - `cargo test -p pq-vault-attack` forges against a key reused several times and asserts the **genuine** `solana-winternitz` verifier accepts it, that one signature resists forgery within a large budget, and that the brute force finds a small preimage. If this crate's reimplementation of the chain walk diverged, the forgery would be rejected and the test would fail.
 - `cargo test -p pq-vault-core` covers deterministic keys, keys that differ per program, deterministic signatures, verification, rejection of a wrong digest, `signed_digest` counting real spends and ignoring forged signatures, changed recipients and other vaults, the 24-word backup (official BIP39 vector, round trip, bad checksum, unknown word, wrong length), and a fixed vector.
+- `cargo test -p pq-vault-cli` covers the ledger parser (only a missing file is empty) and the history reader (inner instructions, lookup tables, missing metadata).
 - `npm test` in `sdk/` loads the WASM build in Node and checks it produces the **same bytes** as native Rust for the shared vector `core/vector.txt` (vault address, bump and the full 858-byte split instruction).
 
 - `npm test` in `sdk/` also runs the TypeScript client against a small in-memory chain. It checks that a different request is refused before the payer is asked to sign, whether the first one is in the ledger or only in chain history; that the ledger is written before signing, and a failed write signs nothing; that a retry sends identical bytes; that unreadable history refuses; and that 20 parallel writers of the file ledger leave one winner. `npm run test:package` installs the packed tarball in an empty project, type-checks against it and loads the signer.
@@ -385,12 +386,12 @@ Balances matched after each step: the recipient received exactly 0.1 SOL, and va
 - The WASM file is imported next to its JS, so the bundler emits it with a content hash for immutable caching.
 - Security headers in `web/vercel.json`: a Content Security Policy that allows scripts only from self (`'unsafe-inline'` is needed for the static export's inline bootstrap, plus `'wasm-unsafe-eval'`) and network calls only to Solana RPC; `frame-ancestors 'none'`; HSTS; `no-referrer`.
 - Hosted on Vercel as project `pq-vault` (root `web/`, linked to GitHub so every push to `main` deploys), at `vault.daniel.london` (DNS already on Vercel).
-- **UI (29 December 2026).** The design follows the agentpad and quant-pad sites:
-  - **Type and palette:** Space Grotesk for body text, IBM Plex Mono for labels and numbers, and Unbounded for display headings, all self-hosted by `next/font`. Near-black panels with an electric cyan (`#3ef0ff`) and violet (`#8b5cff`) accent.
-  - **Hero art:** a static server-rendered SVG of the real key shape, 36 hash chains of 16 links. One link is lit per chain, with digits summing to the target sum 297. It loads no JS and no image, and its animation stops under `prefers-reduced-motion`.
-  - **Responsive:** mobile-first with breakpoints at 640 px and 1,024 px. Touch targets are at least 44 px, inputs are 16 px so iOS doesn't zoom, and there is no sideways scroll at 375 px.
-  - **Writeup:** a sticky table of contents built from this file's headings.
-  - **Measured locally:** Lighthouse mobile scores 100 for accessibility, best practices and SEO. LCP is 67 ms with CLS 0.
+- **UI (redesigned 1 January 2027).** The first version had glowing animated chains, pill buttons and a slogan. The current one is plainer:
+  - **Type and palette:** IBM Plex Sans for text and IBM Plex Mono for addresses, amounts and code, self-hosted by `next/font`. Flat indigo-black panels with thin rules. Violet marks actions, mint marks data and success.
+  - **Hero art:** a static server-rendered SVG of one signature's shape: 36 hash chains of 16 links, with digits that sum to the target 297. Colours separate the links that stay secret, the links in the signature, and the links the verifier hashes. The share card draws the same figure.
+  - **Pages:** `/sdk` and `/writeup` are rendered from `sdk/README.md` and this file at build time, so the site and the repository cannot disagree.
+  - **Responsive:** mobile-first with breakpoints at 640 px and 1,024 px. Inputs are 16 px so iOS doesn't zoom, and no page scrolls sideways at 375 px.
+  - **Measured locally:** Lighthouse mobile scores 100 for performance, accessibility, best practices and SEO. LCP is 1.5 s with simulated mobile throttling, and CLS is 0.
 - A browser test restored the CLI's devnet seed, locally and again on the production site, and found the same vaults as the CLI. After the tombstone upgrade it found vaults 0 to 3 spent and next fresh index 4 from account state alone, which matches the CLI.
 
 ### Code review and fixes (same day)
@@ -465,6 +466,19 @@ After the merge, the same browser test passed in CI on `main` and against the li
 | withdraw vault 1 | `dg8oLaN2HtuXDjzDKaHBK2mkKXkDztQzvKL28FDccbdZUM3Bb3Q5A7cUaRN95ieBxUbnYmnUMZsV1qpT2UGXriZ` | 35,444 |
 
 The browser test then passed three times in a row with the website running on the SDK. The packed tarball (106 KB) also loaded and scanned devnet from a small Vite page, in both the dev server and a production build. The program and the shared key vector did not change.
+
+### CLI fixes (1 January 2027)
+
+The SDK review raised problems that the CLI shared, because both clients follow the same rules. All are fixed:
+
+- **Change vaults are reserved.** If a split was signed but its change vault could not be opened, another command could take that index. Spending it would have locked the first vault for good.
+- **A damaged ledger is an error.** An unreadable ledger used to count as empty, which drops the protection it exists for.
+- **The history check sees everything.** It reads inner instructions and lookup-table accounts, and refuses if the RPC does not report them.
+- **One writer at a time.** A file lock covers the check and the write, so two processes cannot commit one key to two requests.
+- **Prefunded addresses stay usable.** An address that someone sent SOL to before it was opened counts as fresh, as the program already treats it.
+- **`status` looks past gaps** in the vault indices.
+
+Devnet run with a throwaway seed: a split of vault 0 paid by an empty wallet failed after its signature was recorded, with vault 2 as its change vault. The CLI then refused `open 2`, a split of vault 1 chose vault 3, and the same split of vault 0 with a funded payer succeeded into vault 2 (`4UVVtDGuyifPvLD8TUWtXvDgBX28ftrKoyFhgw1JBCJCqTS5FgJz3przyiU9YrLGnAaN7yKrFWpKmuGKbQbLPuTy`, `4EvTAu1RBFK43mGWSkYhFNPrdgcBDRx9V4DD9krGfCVTCwSGFVRaXQsXiXrgu8M4dF5ufMP4thTfhmzB6HcSH5mH`). With the ledger made unreadable, `close` refused. Unit tests cover the ledger parser, the history reader and prefunded addresses. The lock and the directory sync have no regression test.
 
 ## 10. Mainnet checklist
 

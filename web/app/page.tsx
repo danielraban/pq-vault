@@ -1,64 +1,74 @@
-import { HeroChains } from "./hero-chains";
+import { SignatureFigure } from "./signature-figure";
 import { VaultApp } from "./vault";
 
 // Measured on devnet; see docs/WRITEUP.md section 4.
 const stats = [
-  { value: "35.7k", unit: "CU", label: "per spend, 2.5% of a transaction" },
-  { value: "0.000005", unit: "SOL", label: "network fee per transaction" },
-  { value: "849", unit: "bytes", label: "one-time signature, fits one tx" },
-  { value: "15", unit: "KB", label: "Pinocchio program, no Anchor" },
+  { value: "35.7k", unit: "CU", label: "Compute per spend, 2.5% of a transaction's limit" },
+  { value: "0.000005", unit: "SOL", label: "Base network fee per transaction" },
+  { value: "849", unit: "bytes", label: "One-time signature, fits in one transaction" },
+  { value: "15", unit: "KB", label: "On-chain program, built with Pinocchio" },
 ];
 
 const steps = [
   {
-    n: "01",
     title: "One seed, many keys",
-    body: "A 32-byte seed derives a fresh Winternitz key for every vault. Back up 24 words; the app finds your vaults from it alone.",
+    body: "A 32-byte seed derives a new Winternitz key for every vault. Back it up as 24 words, and the app finds your vaults from the seed alone.",
   },
   {
-    n: "02",
-    title: "Sign once, move on",
-    body: "A spend signs exactly one amount and destination. The vault empties: change lands in a fresh vault with a new key.",
+    title: "Each key signs once",
+    body: "A spend signs one exact amount and destination. The vault empties, and any change moves to a new vault with a new key.",
   },
   {
-    n: "03",
-    title: "Spent stays spent",
-    body: "A spent vault becomes a tombstone that can never reopen, so a used key can never guard funds again.",
+    title: "Spent vaults stay closed",
+    body: "A spent vault becomes a permanent marker on-chain. It can never reopen, so a used key can never hold funds again.",
   },
 ];
+
+const example = `import { createVaultClient } from "@pq-vault/sdk";
+import { fileLedger, keypairPayer } from "@pq-vault/sdk/node";
+
+const payer = await keypairPayer(keypairBytes);
+const vaults = await createVaultClient({
+  seed,
+  ledger: fileLedger("./ledger"),
+});
+
+const { next: index } = await vaults.scan();
+await vaults.open({ index, payer, lamports: 20_000_000n });
+
+const { change } = await vaults.send({
+  index, to, lamports: 5_000_000n, payer,
+});
+await vaults.withdraw({ index: change, to, payer });`;
 
 export default function Home() {
   return (
     <>
       <header className="hero">
-        <HeroChains />
         <div className="wrap hero-inner">
-          <span className="eyebrow">Post-quantum · Solana</span>
-          <h1>
-            SOL a quantum computer <span className="grad">cannot take.</span>
-          </h1>
-          <p className="lead">
-            Every vault is locked by a hash-based Winternitz one-time signature, not an Ed25519 key. Shor&apos;s algorithm breaks
-            Ed25519. It does not break Keccak-256.
-          </p>
-          <div className="cta">
-            <a href="#app" className="btn primary">
-              Open a vault
-            </a>
-            <a href="/attack" className="btn">
-              Break it yourself
-            </a>
+          <div>
+            <h1>Post-quantum vaults for SOL</h1>
+            <p className="lead">
+              Solana accounts rely on Ed25519, which a large quantum computer could break. These vaults move funds only on a hash-based
+              one-time signature, checked on-chain.
+            </p>
+            <div className="cta">
+              <a href="#app" className="btn primary">
+                Open a vault
+              </a>
+              <a href="/sdk" className="btn">
+                Build with the SDK
+              </a>
+            </div>
           </div>
-          <p className="badge">
-            <span className="dot" aria-hidden="true" /> Live on devnet · unaudited · do not deposit real funds
-          </p>
+          <SignatureFigure />
         </div>
       </header>
 
-      <section className="stats" aria-label="Measured performance">
+      <section className="stats" aria-label="Measurements">
         <div className="wrap stats-grid">
           {stats.map((s) => (
-            <div key={s.label} className="stat">
+            <div key={s.label}>
               <div className="stat-value mono">
                 {s.value}
                 <span>{s.unit}</span>
@@ -69,15 +79,12 @@ export default function Home() {
         </div>
       </section>
 
-      <section id="app" className="app-sec">
+      <section id="app" className="sec">
         <div className="wrap">
           <div className="sec-head">
-            <div>
-              <span className="eyebrow">App</span>
-              <h2>Your vaults</h2>
-            </div>
+            <h2>Your vaults</h2>
             <p className="lead">
-              Keys live only in this browser, encrypted with your passphrase. A normal wallet pays the fee; it never controls vault
+              Your seed stays in this browser, encrypted with your passphrase. A connected wallet pays the fees and never controls vault
               funds.
             </p>
           </div>
@@ -85,32 +92,56 @@ export default function Home() {
         </div>
       </section>
 
-      <section id="how" className="how">
+      <section id="how" className="sec">
         <div className="wrap">
           <div className="sec-head">
-            <div>
-              <span className="eyebrow">How it works</span>
-              <h2>Hash chains, not curves</h2>
-            </div>
+            <h2>How it works</h2>
             <p className="lead">
-              Forging a signature means inverting Keccak-256. Grover&apos;s algorithm only gives a square-root speedup there.{" "}
-              <a href="/writeup">The full writeup</a> covers the scheme, every measurement and the security limits.
+              Forging a signature means inverting Keccak-256, where the best known quantum attack gives only a square-root speedup. The{" "}
+              <a href="/writeup">writeup</a> covers the scheme, the measurements and the security limits.
             </p>
           </div>
-          <div className="steps">
+          <ol className="steps">
             {steps.map((s) => (
-              <article key={s.n} className="card step">
-                <span className="step-n mono">{s.n}</span>
+              <li key={s.title}>
                 <h3>{s.title}</h3>
                 <p className="muted">{s.body}</p>
-              </article>
+              </li>
             ))}
+          </ol>
+        </div>
+      </section>
+
+      <section id="sdk" className="sec">
+        <div className="wrap">
+          <div className="sec-head">
+            <h2>TypeScript SDK</h2>
+            <p className="lead">Add post-quantum vaults to your own app, bot or backend. This site runs on the same package.</p>
           </div>
-          <p className="next-link">
-            <a href="/roadmap" className="btn">
-              What&apos;s next → Roadmap
-            </a>
-          </p>
+          <div className="sdk-grid">
+            <div>
+              <dl className="facts">
+                <dt>Checks before it signs</dt>
+                <dd>Each request is checked against the ledger and the vault&apos;s on-chain history. A second, different request is refused.</dd>
+                <dt>Safe to retry</dt>
+                <dd>A spend that fails or times out can be sent again with the same signature.</dd>
+                <dt>Browser and Node</dt>
+                <dd>Works with Wallet Standard wallets or a keypair, with no bundler setup.</dd>
+              </dl>
+              <div className="row">
+                <a href="/sdk" className="btn">
+                  Read the SDK docs
+                </a>
+                <span className="muted small">npm beta not published yet</span>
+              </div>
+            </div>
+            <figure className="code">
+              <figcaption>Open, send and withdraw from Node</figcaption>
+              <pre tabIndex={0}>
+                <code>{example}</code>
+              </pre>
+            </figure>
+          </div>
         </div>
       </section>
     </>

@@ -116,7 +116,7 @@ export function VaultApp() {
     <div className="dash">
       <NavWallet wallet={wallet} onConnect={setWallet} />
       <div className="dash-main">
-        <div className="summary card glow">
+        <div className="summary card">
           <div>
             <span className="eyebrow">Total in vaults</span>
             <div className="big mono">
@@ -202,7 +202,7 @@ function Setup({ onDone }: { onDone: (seed: Uint8Array) => Promise<void> }) {
   };
 
   return (
-    <form className="card center-card glow stack" onSubmit={submit}>
+    <form className="card center-card stack" onSubmit={submit}>
       <div className="tabs" role="tablist">
         <button type="button" role="tab" aria-selected={mode === "new"} className={mode === "new" ? "on" : ""} onClick={() => setMode("new")}>
           Create seed
@@ -214,7 +214,7 @@ function Setup({ onDone }: { onDone: (seed: Uint8Array) => Promise<void> }) {
       {mode === "new" ? (
         <>
           <div>
-            <span className="eyebrow">Step 1 · back it up</span>
+            <span className="eyebrow">Step 1: back up your seed</span>
             <p className="muted small">
               These 24 words control every vault you open. Write them down in order and keep them offline. Anyone with them can spend your
               vaults. They work only here, not in Phantom or Solflare.
@@ -237,7 +237,7 @@ function Setup({ onDone }: { onDone: (seed: Uint8Array) => Promise<void> }) {
         </>
       ) : (
         <label>
-          <span className="eyebrow">Seed backup · 24 words (or 64 hex characters)</span>
+          <span className="eyebrow">Seed backup: 24 words (or 64 hex characters)</span>
           <textarea
             name="seed-backup"
             className="mono"
@@ -252,7 +252,7 @@ function Setup({ onDone }: { onDone: (seed: Uint8Array) => Promise<void> }) {
         </label>
       )}
       <label>
-        <span className="eyebrow">{mode === "new" ? "Step 2 · " : ""}Passphrase for this device</span>
+        <span className="eyebrow">{mode === "new" ? "Step 2: p" : "P"}assphrase for this device</span>
         <input name="new-passphrase" type="password" value={pass} onChange={(e) => setPass(e.target.value)} autoComplete="new-password" placeholder="10+ characters" />
       </label>
       {error && <p className="err small">{error}</p>}
@@ -268,7 +268,7 @@ function Unlock({ onDone, onReset }: { onDone: (seed: Uint8Array) => Promise<voi
   const [error, setError] = useState("");
   return (
     <form
-      className="card center-card glow stack"
+      className="card center-card stack"
       onSubmit={async (e) => {
         e.preventDefault();
         try {
@@ -368,8 +368,7 @@ function OpenCard({ index, busy, connected, onOpen }: { index: number; busy: boo
       }}
     >
       <div className="row between">
-        <span className="eyebrow">New vault · key #{index}</span>
-        <span className="plus" aria-hidden="true">+</span>
+        <span className="eyebrow">New vault, key #{index}</span>
       </div>
       <label>
         <span className="sr">SOL to deposit</span>
