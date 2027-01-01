@@ -119,16 +119,22 @@ export async function signedOnChain(rpc: VaultRpc, seed: Uint8Array, index: numb
   return out;
 }
 
+/** Newest transaction format this client reads. If a cluster accepts a newer
+ * one, anyone can make a vault's history unreadable with it. */
+const MAX_TX_VERSION = 1;
+
 async function verifiedInTx(rpc: VaultRpc, seed: Uint8Array, index: number, program: Address, signature: Signature): Promise<string[]> {
-  const tx = await rpc.getTransaction(signature, { encoding: "base64", maxSupportedTransactionVersion: 0, commitment: "confirmed" }).send();
+  const tx = await rpc.getTransaction(signature, { encoding: "base64", maxSupportedTransactionVersion: MAX_TX_VERSION, commitment: "confirmed" }).send();
   if (!tx) throw new VaultError("HISTORY_UNREADABLE", `could not read transaction ${signature}; refusing to sign`);
   const wire = getBase64Encoder().encode(tx.transaction[0]);
   const msg = getCompiledTransactionMessageDecoder().decode(getTransactionDecoder().decode(wire).messageBytes);
-  // Legacy and v0 messages carry `instructions`; every vault spend is one of these.
-  if (!("instructions" in msg)) throw new VaultError("HISTORY_UNREADABLE", `unsupported message version in ${signature}; refusing to sign`);
   // A spend can also sit in a call from another program, or name accounts
   // through a lookup table. Without that metadata we cannot tell.
-  const { innerInstructions, loadedAddresses } = tx.meta ?? {};
+  const { loadedAddresses, computeUnitsConsumed } = tx.meta ?? {};
+  // A transaction that failed to load only paid its fee. Every call costs
+  // compute, so 0 units means no program ran and no inner call exists. Anyone
+  // can land one that lists this vault, so it must not count as unreadable.
+  const innerInstructions = tx.meta?.innerInstructions ?? (computeUnitsConsumed === 0n ? [] : null);
   if (!innerInstructions) throw new VaultError("HISTORY_UNREADABLE", `no inner instructions recorded for ${signature}; refusing to sign`);
   const addresses = [...msg.staticAccounts, ...(loadedAddresses?.writable ?? []), ...(loadedAddresses?.readonly ?? [])];
   const resolve = (i: number): Address => {
@@ -136,7 +142,13 @@ async function verifiedInTx(rpc: VaultRpc, seed: Uint8Array, index: number, prog
     return addresses[i];
   };
   const calls = [
-    ...msg.instructions.map((ix) => ({ program: ix.programAddressIndex, accounts: ix.accountIndices ?? [], data: ix.data ?? new Uint8Array() })),
+    ...("instructions" in msg
+      ? msg.instructions.map((ix) => ({ program: ix.programAddressIndex, accounts: ix.accountIndices ?? [], data: ix.data ?? new Uint8Array() }))
+      : msg.instructionHeaders.map((h, i) => ({
+          program: h.programAccountIndex,
+          accounts: msg.instructionPayloads[i].instructionAccountIndices,
+          data: msg.instructionPayloads[i].instructionData,
+        }))),
     ...innerInstructions.flatMap(({ instructions }) =>
       instructions.map((ix) => ({ program: ix.programIdIndex, accounts: ix.accounts, data: getBase58Encoder().encode(ix.data) })),
     ),

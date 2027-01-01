@@ -179,7 +179,7 @@ The program ID is part of every key. The same seed therefore gives unrelated key
 A signature becomes public as soon as a transaction carrying it lands, even if that transaction then fails. Three layers stop a key from ever signing two *different* messages:
 
 1. **Check before committing.** Clients refuse a request the program would reject before recording or signing anything: an amount that is zero, unparseable or over the balance; a recipient that is the vault or its refund vault; or a new recipient that would end up below the rent-exempt minimum. A program recipient gets a warning, because SOL sent to a program is lost (this Agave version accepts the credit).
-2. **Ledger.** Before signing, the client records the one request the key may sign. The CLI uses `~/.pq-vault/ledger-<program>`, with the refund index. It locks the file while it checks and appends, then syncs the file and its directory. Only a missing ledger counts as empty; one that is unreadable or damaged stops the command. The web uses `localStorage`, keyed by vault address and namespaced per program. A different request is refused, and the same request is allowed as a safe retry. Removing the seed from the browser leaves the ledger in place.
+2. **Ledger.** Before signing, the client records the one request the key may sign. The CLI uses `~/.pq-vault/ledger-<program>`, with the refund index. A command that changes state locks the file from its first check until it ends, and syncs the file and its directory before signing. Only a missing ledger counts as empty; one that is unreadable or damaged stops the command. The web uses `localStorage`, keyed by vault address and namespaced per program. A different request is refused, and the same request is allowed as a safe retry. Removing the seed from the browser leaves the ledger in place.
 3. **Chain history.** Before signing for an open vault, clients list its **entire** transaction history at `confirmed` commitment, 1,000 entries per call, so a failure from a second ago is included. They fetch only the **failed** transactions. A successful spend would already have turned the vault into a tombstone, so for an open vault a revealed signature can only sit in a failed transaction. The shared `signed_digest` function rebuilds each earlier spend's digest and counts it **only if its WOTS signature verifies** against the vault's key. If any verified earlier digest differs from the new request, the client refuses. RPC calls retry with backoff on rate limits (in the web app this covers every call, in the RPC transport); history that still cannot be read means refuse, never "nothing signed". This covers a ledger lost to a new device or cleared storage. Forged entries cannot lock a vault because they do not verify, and dust transfers cannot because they are never fetched.
 
 New vaults and change go only to **fresh** indices: no program account at the address, no ledger entry, and not reserved as the change vault of a pending split. Topping up an open vault is allowed only while its key has never signed.
@@ -475,11 +475,30 @@ The SDK review raised problems that the CLI shared, because both clients follow 
 - **Change vaults are reserved.** If a split was signed but its change vault could not be opened, another command could take that index. Spending it would have locked the first vault for good.
 - **A damaged ledger is an error.** An unreadable ledger used to count as empty, which drops the protection it exists for.
 - **The history check sees everything.** It reads inner instructions and lookup-table accounts, and refuses if the RPC does not report them.
-- **One writer at a time.** A file lock covers the check and the write, so two processes cannot commit one key to two requests.
+- **One writer at a time.** A file lock stops two processes from committing one key to two requests.
 - **Prefunded addresses stay usable.** An address that someone sent SOL to before it was opened counts as fresh, as the program already treats it.
 - **`status` looks past gaps** in the vault indices.
 
-Devnet run with a throwaway seed: a split of vault 0 paid by an empty wallet failed after its signature was recorded, with vault 2 as its change vault. The CLI then refused `open 2`, a split of vault 1 chose vault 3, and the same split of vault 0 with a funded payer succeeded into vault 2 (`4UVVtDGuyifPvLD8TUWtXvDgBX28ftrKoyFhgw1JBCJCqTS5FgJz3przyiU9YrLGnAaN7yKrFWpKmuGKbQbLPuTy`, `4EvTAu1RBFK43mGWSkYhFNPrdgcBDRx9V4DD9krGfCVTCwSGFVRaXQsXiXrgu8M4dF5ufMP4thTfhmzB6HcSH5mH`). With the ledger made unreadable, `close` refused. Unit tests cover the ledger parser, the history reader and prefunded addresses. The lock and the directory sync have no regression test.
+Devnet run with a throwaway seed: a split of vault 0 paid by an empty wallet failed after its signature was recorded, with vault 2 as its change vault. The CLI then refused `open 2`, a split of vault 1 chose vault 3, and the same split of vault 0 with a funded payer succeeded into vault 2 (`4UVVtDGuyifPvLD8TUWtXvDgBX28ftrKoyFhgw1JBCJCqTS5FgJz3przyiU9YrLGnAaN7yKrFWpKmuGKbQbLPuTy`, `4EvTAu1RBFK43mGWSkYhFNPrdgcBDRx9V4DD9krGfCVTCwSGFVRaXQsXiXrgu8M4dF5ufMP4thTfhmzB6HcSH5mH`). With the ledger made unreadable, `close` refused. Unit tests cover the ledger parser, the history reader and prefunded addresses. The directory sync has no regression test.
+
+### Second client review (1 January 2027)
+
+A review of the merged SDK and CLI found four problems. Each is fixed and has a regression test, except that the CLI race is covered only by a test of the lock itself.
+
+- **Anyone could lock a vault for 0.000005 SOL.** The earlier fix refused any failed transaction without recorded inner instructions. A transaction that calls a program that does not exist lands exactly like that, and it can list any vault. Reproduced on devnet against a throwaway vault: after `2uaMPTs966CR3yBm4WED3g9kKonYyhRWpuF7cKWYj2KJJYuHVXBhkTE4pbXBU5qMi3YHu3FPhD5KSZtyN76bYuoz`, the client refused to withdraw. No funds could be taken; the vault was unusable until the client was fixed. Such a transaction reports 0 compute units. Every program call costs compute, so 0 units means that nothing ran and no inner call exists. Clients now accept that case and still check the transaction's own instructions. Missing data with any other compute count still means refuse.
+  The same attack was repeated on devnet against fixed clients. The SDK withdrew (`sKcpUzEQznA6a8APhvFWAF7UD1kb1JXtrP6BCqa4XycX8JtQCLjdJJkT2Qo6yijmS69vdLfmihFBGFiwk6LrTCk`) and the CLI split the attacked vault, while a second CLI split waited for the lock and took the next change vault.
+- **A split could commit to a vault that another process was spending.** The CLI now holds its lock for the whole command. The SDK checks the change vault again just before it commits, and throws `CHANGE_VAULT_TAKEN` if another process opened it.
+- **`scan()` could offer an index that a later vault's pending send had claimed.** It now picks the next index after it has seen every open vault.
+- **A CLI ledger line cut short by a crash could still parse,** with the wrong change vault. A ledger that does not end in a newline is now an error.
+
+### Third client review (1 January 2027)
+
+A review of those fixes found four more problems, all fixed with regression tests unless noted:
+
+- **The same lock worked with v1 transactions.** Devnet accepts the v1 transaction format, and both clients asked the RPC for version 0 at most, so one failed v1 transaction that listed a vault made its history unreadable. Reproduced with `mqrW3Rj556Wtv3rAiXgPiw9aAtuqpRRu388aM49ZKavnDWDEHKy1Bd3L8tJvxAB3WSuuT1cxp1dcTKh6bN5Xpdq`. Both clients now read v1. A future format needs a client update **before** the cluster accepts it; until then the same attack would work again.
+- **The CLI did not check the chain on a retry.** A ledger entry shows what a key may sign, not what it signed. If another client of the same seed had signed something else since, a CLI retry would have added a second signature. The retry now reads history first. This order has no automated test.
+- **A ledger replaced while a command ran** would have received its entry in the deleted old file. The CLI now checks that the file is still the same one before it signs.
+- **Two processes sending the same request** could get `CHANGE_VAULT_TAKEN`, which says that nothing was signed, although one of them had signed. The SDK now reads the ledger again first: the same request resumes, and a different one gets `KEY_COMMITTED`.
 
 ## 10. Mainnet checklist
 
@@ -491,6 +510,7 @@ Do not skip or reorder these:
 4. `solana program set-upgrade-authority <ID> --final`, then check that `solana program show <ID>` shows no authority.
 5. Set `NEXT_PUBLIC_CLUSTER=mainnet`, `NEXT_PUBLIC_PROGRAM`, a paid `NEXT_PUBLIC_RPC`, and add that RPC host to the CSP `connect-src` in `web/vercel.json`. Set `PQ_VAULT_PROGRAM` and `PQ_VAULT_RPC` for the CLI, and update `PROGRAM_ID` in `core/src/lib.rs`.
 6. Test with a small amount first.
+7. Before and after launch, check that the clients read every transaction format the cluster accepts (section 9). Anyone can block spends from a vault with a format the clients cannot read.
 
 What comes before and after this checklist (wallet end-to-end tests, the audit, XMSS keys, token vaults, an SDK) is on the public roadmap at https://vault.daniel.london/roadmap.
 

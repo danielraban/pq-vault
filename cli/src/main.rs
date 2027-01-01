@@ -32,7 +32,7 @@ use solana_transaction_status_client_types::{
     EncodedTransactionWithStatusMeta, UiInstruction, UiTransactionEncoding, option_serializer::OptionSerializer,
 };
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -222,6 +222,14 @@ fn read_ledger(path: &Path) -> Res<Vec<(u32, Entry)>> {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(vec![]),
         Err(e) => return Err(format!("ledger {}: {e}; refusing to continue", path.display()).into()),
     };
+    // A line cut short by a crash can still parse, with the wrong refund index.
+    if !text.is_empty() && !text.ends_with('\n') {
+        return Err(format!(
+            "the last line of {} is incomplete; if a crash cut it off, its key signed nothing and you can delete that line",
+            path.display()
+        )
+        .into());
+    }
     text.lines()
         .map(|line| {
             let bad = || format!("corrupt ledger line in {}: {line:?}", path.display());
@@ -237,6 +245,26 @@ fn read_ledger(path: &Path) -> Res<Vec<(u32, Entry)>> {
             Ok((index.parse().map_err(|_| bad())?, Entry { digest: digest.into(), refund }))
         })
         .collect()
+}
+
+/// Commands that change state hold this lock from their first check until they
+/// end. Two at once could pick the same fresh index, or commit a key to a
+/// refund vault that the other is spending.
+fn lock_ledger(path: &Path) -> Res<fs::File> {
+    let file = fs::OpenOptions::new().append(true).create(true).mode(0o600).open(path)?;
+    file.lock()?;
+    check_same_file(&file, path)?;
+    Ok(file)
+}
+
+/// An editor or a restore can replace the ledger while a command waits or
+/// runs. An entry written to the old file would be lost.
+fn check_same_file(file: &fs::File, path: &Path) -> Res<()> {
+    let id = |m: fs::Metadata| (m.dev(), m.ino());
+    if fs::metadata(path).ok().map(id) != Some(id(file.metadata()?)) {
+        return Err(format!("{} was replaced while this command ran; nothing was signed, run it again", path.display()).into());
+    }
+    Ok(())
 }
 
 fn ledger_entry(c: &Ctx, index: u32) -> Res<Option<Entry>> {
@@ -350,7 +378,9 @@ fn verified_in_tx(c: &Ctx, sig: &solana_signature::Signature, vault: &Address, k
             RpcTransactionConfig {
                 encoding: Some(UiTransactionEncoding::Base64),
                 commitment: Some(CommitmentConfig::confirmed()),
-                max_supported_transaction_version: Some(0),
+                // The newest format. If a cluster accepts a newer one, anyone
+                // can make a vault's history unreadable with it.
+                max_supported_transaction_version: Some(1),
             },
         )
     })?;
@@ -362,7 +392,15 @@ fn verified_in_tx(c: &Ctx, sig: &solana_signature::Signature, vault: &Address, k
 /// Anything the RPC left out is an error, never "nothing signed".
 fn signed_in(tx: &EncodedTransactionWithStatusMeta, program: &Address, vault: &Address, key: &core::Key) -> Res<Vec<[u8; 32]>> {
     let meta = tx.meta.as_ref().ok_or("no transaction metadata")?;
-    let OptionSerializer::Some(inner) = &meta.inner_instructions else { return Err("no inner instructions recorded".into()) };
+    let inner = match (&meta.inner_instructions, &meta.compute_units_consumed) {
+        (OptionSerializer::Some(inner), _) => inner.as_slice(),
+        // A transaction that failed to load only paid its fee. Every call
+        // costs compute, so 0 units means no program ran and no inner call
+        // exists. Anyone can land one that lists this vault, so it must not
+        // count as unreadable.
+        (_, OptionSerializer::Some(0)) => &[],
+        _ => return Err("no inner instructions recorded".into()),
+    };
     let message = tx.transaction.decode().ok_or("cannot decode transaction")?.message;
     let mut keys = message.static_account_keys().to_vec();
     if let OptionSerializer::Some(loaded) = &meta.loaded_addresses {
@@ -389,25 +427,25 @@ fn signed_in(tx: &EncodedTransactionWithStatusMeta, program: &Address, vault: &A
 }
 
 /// Commit `index` to signing only `digest`. Refuses if the ledger or the
-/// chain shows it signed anything else. Persisted before signing.
-fn reserve(c: &Ctx, index: u32, digest: &[u8; 32], refund: Option<u32>) -> Res<()> {
+/// chain shows it signed anything else. Persisted before signing. `ledger` is
+/// the locked ledger file.
+fn reserve(c: &Ctx, ledger: &mut fs::File, index: u32, digest: &[u8; 32], refund: Option<u32>) -> Res<()> {
     let want = hex(digest);
-    // Held until the entry is on disk, so two runs cannot both find the key
-    // unused and commit it to different requests.
-    let mut ledger = fs::OpenOptions::new().append(true).create(true).mode(0o600).open(ledger_path(c))?;
-    ledger.lock()?;
-    if let Some(e) = ledger_entry(c, index)? {
-        return if e.digest == want {
-            Ok(()) // exact retry: same signature, safe
-        } else {
-            Err(format!("key {index} already signed a different request; refusing").into())
-        };
+    let prior = ledger_entry(c, index)?;
+    if prior.as_ref().is_some_and(|e| e.digest != want) {
+        return Err(format!("key {index} already signed a different request; refusing").into());
     }
+    // Checked on a retry too: an entry does not prove that the key signed it,
+    // and another client of this seed may have signed something else since.
     if signed_on_chain(c, index)?.iter().any(|d| d != digest) {
         return Err(format!("key {index} signed a different request on-chain; refusing").into());
     }
+    check_same_file(ledger, &ledger_path(c))?;
+    if prior.is_some() {
+        return Ok(()); // exact retry: same signature, safe
+    }
     let refund = refund.map_or("-".to_string(), |r| r.to_string());
-    writeln!(ledger, "{index} {want} {refund}")?;
+    ledger.write_all(format!("{index} {want} {refund}\n").as_bytes())?;
     ledger.sync_all()?;
     // A new file is durable only once its directory is synced too.
     fs::File::open(&c.home)?.sync_all()?;
@@ -517,6 +555,7 @@ pub(crate) fn open_ix(c: &Ctx, index: u32) -> Instruction {
 }
 
 fn open(c: &Ctx, index: u32, lamports: u64) -> Res<()> {
+    let _lock = lock_ledger(&ledger_path(c))?;
     check_not_reserved(c, index)?;
     let (addr, ..) = vault(c, index);
     let mut ixs = vec![];
@@ -536,6 +575,7 @@ fn open(c: &Ctx, index: u32, lamports: u64) -> Res<()> {
 }
 
 fn split(c: &Ctx, index: u32, amount: u64, to: Address) -> Res<()> {
+    let mut ledger = lock_ledger(&ledger_path(c))?;
     let (from, ..) = vault(c, index);
     let (st, balance) = state(c, index)?;
     if st != VaultState::Open {
@@ -557,7 +597,7 @@ fn split(c: &Ctx, index: u32, amount: u64, to: Address) -> Res<()> {
     }
     check_recipient(c, &to, &[from, refund], amount)?;
     let digest = core::split_digest(c.program.as_array(), from.as_array(), amount, to.as_array(), refund.as_array());
-    reserve(c, index, &digest, Some(refund_index))?;
+    reserve(c, &mut ledger, index, &digest, Some(refund_index))?;
     // Open the refund vault in its own tx so the spend fits in 1232 bytes.
     if refund_state == VaultState::Fresh {
         send(c, OPEN_CU, &[refund], vec![open_ix(c, refund_index)])?;
@@ -577,6 +617,7 @@ fn split(c: &Ctx, index: u32, amount: u64, to: Address) -> Res<()> {
 }
 
 fn close(c: &Ctx, index: u32, to: Address) -> Res<()> {
+    let mut ledger = lock_ledger(&ledger_path(c))?;
     let (from, ..) = vault(c, index);
     let (st, balance) = state(c, index)?;
     if st != VaultState::Open {
@@ -585,7 +626,7 @@ fn close(c: &Ctx, index: u32, to: Address) -> Res<()> {
     check_not_reserved(c, index)?;
     check_recipient(c, &to, &[from], spendable(c, balance)?)?;
     let digest = core::close_digest(c.program.as_array(), from.as_array(), to.as_array());
-    reserve(c, index, &digest, None)?;
+    reserve(c, &mut ledger, index, &digest, None)?;
     let ix = Instruction {
         program_id: c.program,
         accounts: vec![AccountMeta::new(from, false), AccountMeta::new(to, false)],
@@ -615,7 +656,12 @@ mod tests {
         let entries = read_ledger(&path).unwrap();
         assert_eq!(entries.iter().map(|(i, e)| (*i, e.refund)).collect::<Vec<_>>(), [(0, Some(1)), (3, None), (4, None)]);
         // Truncated by a crash, damaged, or not readable at all.
-        for bad in [format!("0 {}", &digest[..40]), "0".into(), "0 abcd -".into(), format!("x {digest} -"), format!("0 {digest} ?")] {
+        for bad in [format!("0 {}\n", &digest[..40]), "0\n".into(), "0 abcd -\n".into(), format!("x {digest} -\n"), format!("0 {digest} ?\n")] {
+            fs::write(&path, bad).unwrap();
+            assert!(read_ledger(&path).is_err());
+        }
+        // "0 <digest> 12\n" cut short still looks like an entry.
+        for bad in [format!("0 {digest} 1"), format!("0 {digest}"), format!("0 {digest} 12\n1 {digest} 3")] {
             fs::write(&path, bad).unwrap();
             assert!(read_ledger(&path).is_err());
         }
@@ -623,6 +669,82 @@ mod tests {
         assert!(read_ledger(&path).is_err());
         assert!(read_ledger(&dir).is_err(), "a directory is not an empty ledger");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn one_command_holds_the_ledger_at_a_time() {
+        let dir = scratch("lock");
+        let path = dir.join("ledger");
+        let held = lock_ledger(&path).unwrap();
+        let other = fs::File::open(&path).unwrap();
+        assert!(other.try_lock().is_err());
+        assert!(read_ledger(&path).unwrap().is_empty(), "the holder can still read it");
+        check_same_file(&held, &path).unwrap();
+        fs::write(dir.join("new"), "").unwrap();
+        fs::rename(dir.join("new"), &path).unwrap();
+        assert!(check_same_file(&held, &path).is_err(), "replaced while held");
+        fs::remove_file(&path).unwrap();
+        assert!(check_same_file(&held, &path).is_err(), "deleted while held");
+        drop(held);
+        other.try_lock().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A transaction that fails to load lands with no inner instructions and
+    /// 0 compute units. It must not lock the vault, but a real spend in its
+    /// own instructions is public and still counts.
+    #[test]
+    fn a_transaction_that_never_ran_is_readable() {
+        let (seed, program, recipient) = ([7; 32], Address::new_from_array([5; 32]), Address::new_from_array([3; 32]));
+        let key = core::verifying_key(&seed, program.as_array(), 0);
+        let vault = Address::new_from_array(core::vault_address(program.as_array(), &key).0);
+        let digest = core::close_digest(program.as_array(), vault.as_array(), recipient.as_array());
+        let accounts = vec![AccountMeta::new(vault, false), AccountMeta::new(recipient, false)];
+        let run = |program_id: Address, data: Vec<u8>, units: serde_json::Value| {
+            let ix = Instruction { program_id, accounts: accounts.clone(), data };
+            let tx = Transaction::new_unsigned(Message::new(&[ix], Some(&Keypair::new().pubkey())));
+            let tx: EncodedTransactionWithStatusMeta = serde_json::from_value(serde_json::json!({
+                "transaction": [bs58::encode(bincode::serialize(&tx).unwrap()).into_string(), "base58"],
+                "meta": {
+                    "err": "ProgramAccountNotFound", "status": { "Err": "ProgramAccountNotFound" }, "fee": 5000,
+                    "preBalances": [], "postBalances": [], "innerInstructions": null, "computeUnitsConsumed": units,
+                },
+            }))
+            .unwrap();
+            signed_in(&tx, &program, &vault, &key)
+        };
+        let missing = Address::new_from_array([9; 32]);
+        assert!(run(missing, vec![1], 0.into()).unwrap().is_empty());
+        let close = core::close_data(&core::sign(&seed, program.as_array(), 0, &digest));
+        assert_eq!(run(program, close, 0.into()).unwrap(), [digest]);
+        assert!(run(missing, vec![1], 150.into()).is_err(), "it ran, so calls may be missing");
+        assert!(run(missing, vec![1], serde_json::Value::Null).is_err(), "the RPC does not say");
+    }
+
+    /// Devnet accepts v1 transactions, so a spend can sit in one.
+    #[test]
+    fn history_reads_v1_transactions() {
+        let (seed, program, recipient) = ([7; 32], Address::new_from_array([5; 32]), Address::new_from_array([3; 32]));
+        let key = core::verifying_key(&seed, program.as_array(), 0);
+        let vault = Address::new_from_array(core::vault_address(program.as_array(), &key).0);
+        let digest = core::close_digest(program.as_array(), vault.as_array(), recipient.as_array());
+        let ix = Instruction {
+            program_id: program,
+            accounts: vec![AccountMeta::new(vault, false), AccountMeta::new(recipient, false)],
+            data: core::close_data(&core::sign(&seed, program.as_array(), 0, &digest)),
+        };
+        let payer = Keypair::new();
+        let message = solana_message::v1::Message::try_compile_with_config(&payer.pubkey(), &[ix], Default::default(), Default::default()).unwrap();
+        let tx = solana_transaction::versioned::VersionedTransaction::try_new(solana_message::VersionedMessage::V1(message), &[&payer]).unwrap();
+        let tx: EncodedTransactionWithStatusMeta = serde_json::from_value(serde_json::json!({
+            "transaction": [bs58::encode(wincode::serialize(&tx).unwrap()).into_string(), "base58"],
+            "version": 1,
+            "meta": {
+                "err": null, "status": { "Ok": null }, "fee": 0, "preBalances": [], "postBalances": [], "innerInstructions": [],
+            },
+        }))
+        .unwrap();
+        assert_eq!(signed_in(&tx, &program, &vault, &key).unwrap(), [digest]);
     }
 
     /// A failed transaction whose only vault spend is a call from another

@@ -111,13 +111,13 @@ export async function createVaultClient(options: VaultClientOptions): Promise<Va
    * a tombstone that can never reopen; anything else never held a key, even
    * if someone already sent SOL to its address. The next vault goes to the
    * first such index that no ledger entry or pending send (`reserved`, change
-   * index to sending index) has claimed. Claimed indices leave gaps, so the
-   * walk goes on past the first free one.
+   * index to sending index) has claimed. Claimed indices leave gaps, and a
+   * later vault can claim an earlier index, so `next` is picked after the walk.
    */
   async function survey() {
     const open: Vault[] = [];
     const reserved = new Map<number, number>();
-    let next: number | undefined;
+    const unopened: number[] = [];
     const rent = await vaultRent();
     for (let start = 0; start < MAX_INDEX; start += BATCH) {
       const addrs = Array.from({ length: BATCH }, (_, i) => at(start + i));
@@ -128,11 +128,14 @@ export async function createVaultClient(options: VaultClientOptions): Promise<Va
           const pending = await ledger.get(addrs[i]);
           if (pending?.op === "split") reserved.set(pending.refund, index);
           open.push({ index, address: addrs[i], lamports: acct.lamports - rent, pending });
-        } else if (!acct?.spent && next === undefined && !reserved.has(index) && !(await ledger.get(addrs[i]))) {
-          next = index;
+        } else if (!acct?.spent) {
+          unopened.push(index);
         }
       }
-      if (next !== undefined && !found.slice(-GAP).some((a) => a?.open || a?.spent)) return { open, next, reserved };
+      if (found.slice(-GAP).some((a) => a?.open || a?.spent)) continue;
+      for (const next of unopened) {
+        if (!reserved.has(next) && !(await ledger.get(at(next)))) return { open, next, reserved };
+      }
     }
     throw new VaultError("NO_FRESH_KEY", `no fresh key below index ${MAX_INDEX}`);
   }
@@ -183,12 +186,24 @@ export async function createVaultClient(options: VaultClientOptions): Promise<Va
     if ((await signedOnChain(rpc, seed, index, programId)).some((d) => d !== digest)) {
       throw new VaultError("KEY_COMMITTED", `the key of vault ${index} signed a different request on-chain; refusing so it cannot be forged`);
     }
+    // Reading history can take seconds. If another process opened the chosen
+    // change vault meanwhile, it may also spend it, and then this request could
+    // never succeed. Opening and spending take two confirmed transactions, so a
+    // check right before the commit is enough.
+    let change = refundAcct;
+    if (!prior && refund) {
+      [change] = await accounts([refund]);
+      // If it opened the vault for this same spend, the ledger decides below.
+      if ((change?.open || change?.spent) && !(await ledger.get(vault))) {
+        throw new VaultError("CHANGE_VAULT_TAKEN", `another process just opened the chosen change vault; nothing was signed, so send again`);
+      }
+    }
     // The stored record decides, not ours: another process may have won.
     if (digestOf(vault, await ledger.putIfAbsent(vault, record)) !== digest) throw committed(index);
 
     if (record.op === "close") return sendTransaction(rpc, payer, chain, SPEND_CU, [closeIx(seed, index, to, programId)]);
     // Open the change vault in its own transaction so the spend fits in 1232 bytes.
-    if (!refundAcct?.open) await sendTransaction(rpc, payer, chain, OPEN_CU, [openIx(seed, record.refund, payer.address, programId)]);
+    if (!change?.open) await sendTransaction(rpc, payer, chain, OPEN_CU, [openIx(seed, record.refund, payer.address, programId)]);
     return sendTransaction(rpc, payer, chain, SPEND_CU, [splitIx(seed, index, amount, to, record.refund, programId)]);
   }
 

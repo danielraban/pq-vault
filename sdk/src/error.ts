@@ -11,6 +11,8 @@ export type VaultErrorCode =
   | "CHANGE_VAULT_SPENT"
   /** Another vault's pending send needs this index. Retry that send first. */
   | "CHANGE_VAULT_RESERVED"
+  /** Another process opened the chosen change vault first. Nothing was signed; send again. */
+  | "CHANGE_VAULT_TAKEN"
   | "INVALID_INDEX"
   | "INVALID_AMOUNT"
   | "INSUFFICIENT_FUNDS"

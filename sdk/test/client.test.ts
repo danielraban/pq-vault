@@ -4,13 +4,22 @@ import { mkdtemp, readdir, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  appendTransactionMessageInstructions,
+  compileTransaction,
+  createTransactionMessage,
   generateKeyPairSigner,
+  getBase64EncodedWireTransaction,
   getBase58Decoder,
   getBase64Decoder,
   getBase64Encoder,
   getCompiledTransactionMessageDecoder,
   getTransactionDecoder,
+  pipe,
+  setTransactionMessageFeePayer,
+  setTransactionMessageLifetimeUsingBlockhash,
   type Address,
+  type Blockhash,
+  type Instruction,
   type Signature,
 } from "@solana/kit";
 import { beforeEach, describe, expect, test, vi } from "vitest";
@@ -32,6 +41,8 @@ class Chain {
   /** Called with each transaction; return an error to make it land and fail. */
   fail: (data: Uint8Array[]) => unknown = () => null;
   historyReadable = true;
+  /** Runs before the history of a vault is listed. */
+  onHistory: () => Promise<void> = async () => {};
   costReadable = true;
   meta: object = { innerInstructions: [], loadedAddresses: { writable: [], readonly: [] } };
 
@@ -82,13 +93,15 @@ class Chain {
           return x ? { ...x, data: [getBase64Decoder().decode(x.data), "base64"] } : null;
         }),
       }),
-      getSignaturesForAddress: (a: Address) => {
+      getSignaturesForAddress: async (a: Address) => {
+        await this.onHistory();
         if (!this.historyReadable) throw new Error("HTTP 429");
         return this.txs.filter((t) => t.keys.includes(a)).reverse();
       },
-      getTransaction: (s: Signature) => {
+      getTransaction: (s: Signature, { maxSupportedTransactionVersion: max }: { maxSupportedTransactionVersion: number }) => {
         const t = this.txs.find((t) => t.signature === s);
         if (!this.costReadable) throw new Error("HTTP 429");
+        if (t && Number(messageOf(t.wire).version) > max) throw new Error("Transaction version is not supported by the requesting client");
         return t && { transaction: [t.wire, "base64"], meta: { computeUnitsConsumed: 1n, ...this.meta } };
       },
       getLatestBlockhash: () => ({ value: { blockhash: SYSTEM, lastValidBlockHeight: 1n } }),
@@ -101,8 +114,24 @@ class Chain {
   }
 }
 
+const messageOf = (wire: string) =>
+  getCompiledTransactionMessageDecoder().decode(getTransactionDecoder().decode(getBase64Encoder().encode(wire)).messageBytes);
+
+/** A v1 transaction with one instruction, as base64. */
+const v1Wire = (ix: Instruction) =>
+  getBase64EncodedWireTransaction(
+    compileTransaction(
+      pipe(
+        createTransactionMessage({ version: 1 }),
+        (m) => setTransactionMessageFeePayer(payer.address, m),
+        (m) => setTransactionMessageLifetimeUsingBlockhash({ blockhash: SYSTEM as string as Blockhash, lastValidBlockHeight: 1n }, m),
+        (m) => appendTransactionMessageInstructions([ix], m),
+      ),
+    ),
+  );
+
 function decodeMessage(wire: string) {
-  const msg = getCompiledTransactionMessageDecoder().decode(getTransactionDecoder().decode(getBase64Encoder().encode(wire)).messageBytes);
+  const msg = messageOf(wire);
   if (!("instructions" in msg)) throw new Error("unexpected message version");
   return msg;
 }
@@ -205,6 +234,54 @@ describe("indices", () => {
     expect(await c.scan()).toMatchObject({ open: [{ index: 3 }], next: 4 });
   });
 
+  test("a later vault's pending send keeps an earlier index", async () => {
+    const ledger = memoryLedger();
+    const c = await client(ledger);
+    for (let i = 0; i < 3; i++) await c.open({ payer, lamports: SOL });
+    chain.accounts.delete(c.address(1)); // a gap, as the CLI can leave
+    ledger.map.set(c.address(2), { op: "split", lamports: "5000", to: alice, refund: 1 });
+    expect((await c.scan()).next).toBe(3);
+    await expect(c.open({ index: 1, payer, lamports: SOL })).rejects.toEqual(code("CHANGE_VAULT_RESERVED"));
+  });
+
+  test("a change vault opened by another process is not committed to", async () => {
+    const ledger = memoryLedger();
+    const c = await client(ledger);
+    await c.open({ payer, lamports: SOL });
+    const other = await client(ledger);
+    // The other process opens vault 1 while this one reads history.
+    chain.onHistory = async () => {
+      chain.onHistory = async () => {};
+      await other.open({ payer, lamports: SOL });
+      signed.length = 0;
+    };
+    const request = { index: 0, to: alice, lamports: 5000n, payer };
+    await expect(c.send(request)).rejects.toEqual(code("CHANGE_VAULT_TAKEN"));
+    expect(signed).toEqual([]);
+    expect(ledger.map.size).toBe(0);
+    expect(await c.send(request)).toMatchObject({ change: 2 });
+  });
+
+  test("the same send from two processes resumes, a different one is refused", async () => {
+    const reject = { ...payer, signTransaction: async () => Promise.reject(new Error("closed tab")) };
+    for (const lamports of [5000n, 6000n]) {
+      const ledger = memoryLedger();
+      const c = await client(ledger);
+      const { index } = await c.open({ payer, lamports: SOL });
+      const other = await client(ledger);
+      // The other process commits, opens the change vault, then stops.
+      chain.onHistory = async () => {
+        chain.onHistory = async () => {};
+        let calls = 0;
+        const once = { ...payer, signTransaction: (tx: Uint8Array) => (calls++ ? reject : payer).signTransaction(tx, DEVNET.chain) };
+        await expect(other.send({ index, to: alice, lamports: 5000n, payer: once })).rejects.toThrow("closed tab");
+      };
+      const mine = c.send({ index, to: alice, lamports, payer });
+      if (lamports === 5000n) expect(await mine).toMatchObject({ change: index + 1 });
+      else await expect(mine).rejects.toEqual(code("KEY_COMMITTED"));
+    }
+  });
+
   test("SOL sent to the next address before it opens is not stranded", async () => {
     const c = await client();
     chain.get(c.address(0)).lamports = SOL;
@@ -286,6 +363,35 @@ describe("one signature per key", () => {
     await expect(c.withdraw({ index: 0, to: bob, payer })).rejects.toEqual(code("HISTORY_UNREADABLE"));
     chain.meta = { innerInstructions: null };
     await expect(c.withdraw({ index: 0, to: bob, payer })).rejects.toEqual(code("HISTORY_UNREADABLE"));
+  });
+
+  test("a transaction that never ran cannot lock a vault, but its signature counts", async () => {
+    const c = await client();
+    await c.open({ payer, lamports: SOL });
+    const vault = c.address(0);
+    // What devnet returns for a call to a program that does not exist.
+    const neverRan = { innerInstructions: null, computeUnitsConsumed: 0n, loadedAddresses: { writable: [], readonly: [] } };
+    chain.txs.push({ signature: "spam" as Signature, wire: chain.txs[0].wire, err: "ProgramAccountNotFound", keys: [vault] });
+    chain.fail = failSpends;
+    chain.meta = neverRan;
+    await expect(c.withdraw({ index: 0, to: alice, payer })).rejects.toEqual(code("TRANSACTION_FAILED"));
+    chain.fail = () => null;
+    const restored = await client();
+    await expect(restored.withdraw({ index: 0, to: bob, payer })).rejects.toEqual(code("KEY_COMMITTED"));
+    await restored.withdraw({ index: 0, to: alice, payer });
+    expect(chain.get(alice).lamports).toBe(SOL);
+  });
+
+  test("v1 transactions are read: spam cannot lock a vault, a real spend counts", async () => {
+    const c = await client();
+    await c.open({ payer, lamports: SOL });
+    const keys = [c.address(0)];
+    const spam = { programAddress: bob, accounts: [{ address: keys[0], role: 1 }], data: new Uint8Array([1]) };
+    chain.txs.push({ signature: "v1spam" as Signature, wire: v1Wire(spam), err: "failed", keys });
+    chain.txs.push({ signature: "v1spend" as Signature, wire: v1Wire(closeIx(seed, 0, alice)), err: "failed", keys });
+    await expect(c.withdraw({ index: 0, to: bob, payer })).rejects.toEqual(code("KEY_COMMITTED"));
+    await c.withdraw({ index: 0, to: alice, payer });
+    expect(chain.get(alice).lamports).toBe(SOL);
   });
 
   test("unreadable history refuses, and commits nothing", async () => {
