@@ -10,3 +10,4 @@ node_modules/
 web/next-env.d.ts
 *.tsbuildinfo
 web/out/
+web/test-results/
