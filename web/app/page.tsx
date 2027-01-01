@@ -13,7 +13,7 @@ const steps = [
   {
     n: "01",
     title: "One seed, many keys",
-    body: "A 32-byte seed derives a fresh Winternitz key for every vault. Back up one line of hex; the app finds your vaults from it alone.",
+    body: "A 32-byte seed derives a fresh Winternitz key for every vault. Back up 24 words; the app finds your vaults from it alone.",
   },
   {
     n: "02",

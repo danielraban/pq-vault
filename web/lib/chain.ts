@@ -7,7 +7,8 @@ import {
   address,
   appendTransactionMessageInstructions,
   compileTransaction,
-  createSolanaRpc,
+  createDefaultRpcTransport,
+  createSolanaRpcFromTransport,
   createTransactionMessage,
   getAddressDecoder,
   getAddressEncoder,
@@ -22,6 +23,7 @@ import {
   type Address,
   type Base64EncodedWireTransaction,
   type Instruction,
+  type RpcTransport,
   type Signature,
 } from "@solana/kit";
 import type { Wallet, WalletAccount } from "@wallet-standard/base";
@@ -45,7 +47,25 @@ const COMPUTE_BUDGET = address("ComputeBudget111111111111111111111111111111");
 export const SPEND_CU = 40_000;
 export const OPEN_CU = 6_000;
 
-export const rpc = createSolanaRpc(RPC_URL);
+/**
+ * Retry every RPC call that fails in transport (rate limits, network, 5xx):
+ * 0.5 s, 1 s, 2 s, ... JSON-RPC errors, such as a failed preflight, come back
+ * as normal responses and are not retried. Resending a transaction is safe:
+ * it is the same signed bytes, so it can land only once.
+ */
+const http = createDefaultRpcTransport({ url: RPC_URL });
+const transport: RpcTransport = async (request) => {
+  for (let i = 1, wait = 500; ; i++, wait *= 2) {
+    try {
+      return await http(request);
+    } catch (e) {
+      if (i >= 6) throw e;
+      await new Promise((r) => setTimeout(r, wait));
+    }
+  }
+};
+
+export const rpc = createSolanaRpcFromTransport(transport);
 const addrEnc = getAddressEncoder();
 const addrDec = getAddressDecoder();
 const programBytes = addrEnc.encode(PROGRAM) as Uint8Array;
@@ -53,6 +73,11 @@ const bytes = (a: Address) => addrEnc.encode(a) as Uint8Array;
 
 let ready: Promise<unknown> | undefined;
 export const loadWasm = () => (ready ??= init());
+
+/** Seed backup as 24 BIP39 words, and back from words or 64 hex characters.
+ * Call after `loadWasm()`. */
+export const seedToWords = (seed: Uint8Array): string => wasm.seed_to_words(seed);
+export const parseBackup = (text: string): Uint8Array => wasm.parse_backup(text);
 
 export const explorer = (sig: string) => `https://explorer.solana.com/tx/${sig}${cluster.explorer}`;
 
@@ -106,18 +131,6 @@ export async function scan(seed: Uint8Array, reserved: (i: number) => boolean): 
 
 const FETCH_BATCH = 4;
 
-/** Retry transient RPC failures (rate limits, timeouts): 0.5 s, 1 s, 2 s, ... */
-async function withRetry<T>(f: () => Promise<T>, tries = 6): Promise<T> {
-  for (let i = 1, wait = 500; ; i++, wait *= 2) {
-    try {
-      return await f();
-    } catch (e) {
-      if (i >= tries) throw e;
-      await new Promise((r) => setTimeout(r, wait));
-    }
-  }
-}
-
 /**
  * Digests key `index` really signed, rebuilt from its vault's full on-chain
  * history. Only failed transactions are fetched: a successful spend would
@@ -132,7 +145,7 @@ export async function signedOnChain(seed: Uint8Array, index: number): Promise<st
   const vault = vaultAddress(seed, index);
   const failed: Signature[] = [];
   for (let before: Signature | undefined; ; ) {
-    const page = await withRetry(() => rpc.getSignaturesForAddress(vault, { limit: 1000, before, commitment: "confirmed" }).send());
+    const page = await rpc.getSignaturesForAddress(vault, { limit: 1000, before, commitment: "confirmed" }).send();
     failed.push(...page.filter((p) => p.err !== null).map((p) => p.signature));
     if (page.length < 1000) break;
     before = page[page.length - 1].signature;
@@ -146,7 +159,7 @@ export async function signedOnChain(seed: Uint8Array, index: number): Promise<st
 }
 
 async function verifiedInTx(seed: Uint8Array, index: number, signature: Signature): Promise<string[]> {
-  const tx = await withRetry(() => rpc.getTransaction(signature, { encoding: "base64", maxSupportedTransactionVersion: 0, commitment: "confirmed" }).send());
+  const tx = await rpc.getTransaction(signature, { encoding: "base64", maxSupportedTransactionVersion: 0, commitment: "confirmed" }).send();
   if (!tx) throw new Error(`could not read transaction ${signature}; refusing to sign`);
   const wire = getBase64Encoder().encode(tx.transaction[0]);
   const msg = getCompiledTransactionMessageDecoder().decode(getTransactionDecoder().decode(wire).messageBytes);

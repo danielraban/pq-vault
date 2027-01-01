@@ -5,10 +5,14 @@ export function close_data(seed: Uint8Array | number[], index: number, program: 
 
 export function open_data(seed: Uint8Array | number[], index: number, program: Uint8Array | number[]): Uint8Array;
 
+export function parse_backup(text: string): Uint8Array;
+
 /**
  * Digest of a split/close request, to compare with chain history.
  */
 export function request_digest(program: Uint8Array | number[], vault: Uint8Array | number[], close: boolean, amount: bigint, recipient: Uint8Array | number[], refund: Uint8Array | number[]): Uint8Array;
+
+export function seed_to_words(seed: Uint8Array | number[]): string;
 
 /**
  * The digest key `index` really signed in a past instruction (32
@@ -30,7 +34,9 @@ export interface InitOutput {
     readonly memory: WebAssembly.Memory;
     readonly close_data: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
     readonly open_data: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
+    readonly parse_backup: (a: number, b: number) => [number, number, number, number];
     readonly request_digest: (a: number, b: number, c: number, d: number, e: number, f: bigint, g: number, h: number, i: number, j: number) => [number, number, number, number];
+    readonly seed_to_words: (a: number, b: number) => [number, number, number, number];
     readonly signed_digest: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
     readonly split_data: (a: number, b: number, c: number, d: number, e: number, f: bigint, g: number, h: number, i: number, j: number) => [number, number, number, number];
     readonly vault_for: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
@@ -38,6 +44,7 @@ export interface InitOutput {
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_free: (a: number, b: number, c: number) => void;
     readonly __externref_table_dealloc: (a: number) => void;
+    readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_start: () => void;
 }
 

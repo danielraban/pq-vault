@@ -192,12 +192,12 @@ function Setup({ onDone }: { onDone: (seed: Uint8Array) => void }) {
   const [saved, setSaved] = useState(false);
   const [pass, setPass] = useState("");
   const [error, setError] = useState("");
-  const hex = store.toHex(seed);
+  const [words] = useState(() => chain.seedToWords(seed));
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      const s = mode === "new" ? seed : store.fromHex(backup);
+      const s = mode === "new" ? seed : chain.parseBackup(backup);
       await store.saveSeed(s, pass);
       onDone(s);
     } catch (err) {
@@ -219,18 +219,21 @@ function Setup({ onDone }: { onDone: (seed: Uint8Array) => void }) {
         <>
           <div>
             <span className="eyebrow">Step 1 · back it up</span>
-            <p className="muted small">This seed controls every vault you open. Write it down and keep it offline. Anyone with it can spend your vaults.</p>
+            <p className="muted small">
+              These 24 words control every vault you open. Write them down in order and keep them offline. Anyone with them can spend your
+              vaults. They work only here, not in Phantom or Solflare.
+            </p>
           </div>
           <div className="seed-grid mono" aria-label="Seed backup">
-            {hex.match(/.{8}/g)!.map((g, i) => (
+            {words.split(" ").map((w, i) => (
               <span key={i}>
                 <i>{i + 1}</i>
-                {g}
+                {w}
               </span>
             ))}
           </div>
           <div className="row">
-            <Copy text={hex} label="Copy seed" />
+            <Copy text={words} label="Copy words" />
           </div>
           <label className="check">
             <input name="saved" type="checkbox" checked={saved} onChange={(e) => setSaved(e.target.checked)} /> I saved my seed somewhere safe
@@ -238,8 +241,18 @@ function Setup({ onDone }: { onDone: (seed: Uint8Array) => void }) {
         </>
       ) : (
         <label>
-          <span className="eyebrow">Seed backup · 64 hex characters</span>
-          <input name="seed-backup" className="mono" value={backup} onChange={(e) => setBackup(e.target.value)} autoComplete="off" spellCheck={false} />
+          <span className="eyebrow">Seed backup · 24 words (or 64 hex characters)</span>
+          <textarea
+            name="seed-backup"
+            className="mono"
+            rows={4}
+            value={backup}
+            onChange={(e) => setBackup(e.target.value)}
+            autoComplete="off"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
+          />
         </label>
       )}
       <label>

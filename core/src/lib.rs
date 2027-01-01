@@ -61,6 +61,33 @@ pub fn sign(seed: &[u8; 32], program: &[u8; 32], index: u32, digest: &[u8; 32]) 
     secret(seed, program, index).sign_at(0, digest, fill).expect("salt").into_bytes()
 }
 
+/// The seed as 24 BIP39 English words. The words encode the seed itself (the
+/// BIP39 entropy, not the PBKDF2 output that wallets derive keys from), so
+/// they convert back to the same 32 bytes.
+pub fn seed_to_words(seed: &[u8; 32]) -> String {
+    let m = bip39::Mnemonic::from_entropy(seed).expect("32 bytes is valid entropy");
+    m.words().collect::<Vec<_>>().join(" ")
+}
+
+/// Read a seed backup: 24 BIP39 words with a valid checksum, or 64 hex
+/// characters. Case and spacing do not matter.
+pub fn parse_backup(text: &str) -> Result<[u8; 32], &'static str> {
+    let text = text.trim().to_ascii_lowercase();
+    if text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(core::array::from_fn(|i| u8::from_str_radix(&text[2 * i..2 * i + 2], 16).unwrap()));
+    }
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.len() != 24 {
+        return Err("backup must be 24 words or 64 hex characters");
+    }
+    let m = bip39::Mnemonic::parse_in_normalized(bip39::Language::English, &words.join(" ")).map_err(|e| match e {
+        bip39::Error::UnknownWord(_) => "backup has a word that is not in the BIP39 English list",
+        _ => "backup words do not match their checksum; check spelling and order",
+    })?;
+    let (entropy, _) = m.to_entropy_array();
+    Ok(entropy[..32].try_into().unwrap())
+}
+
 /// For a past top-level instruction to the vault program, the digest the
 /// key of `vault` really signed, or `None`. `None` unless the instruction is
 /// a well-formed split or close of `vault` whose signature verifies against
@@ -139,6 +166,16 @@ mod wasm {
 
     fn arr<const N: usize>(b: &[u8]) -> Result<[u8; N], JsError> {
         b.try_into().map_err(|_| JsError::new(&format!("expected {N} bytes")))
+    }
+
+    #[wasm_bindgen]
+    pub fn seed_to_words(seed: &[u8]) -> Result<String, JsError> {
+        Ok(super::seed_to_words(&arr(seed)?))
+    }
+
+    #[wasm_bindgen]
+    pub fn parse_backup(text: &str) -> Result<Vec<u8>, JsError> {
+        super::parse_backup(text).map(|s| s.to_vec()).map_err(JsError::new)
     }
 
     /// Returns `key(41) ‖ vault(32) ‖ bump(1)`.
@@ -229,6 +266,24 @@ mod tests {
         // Another vault's instruction, or an open, does not count.
         assert_eq!(signed_digest(&p, &v, &key, &real_close, &[f, r]), None);
         assert_eq!(signed_digest(&p, &v, &key, &open_data(1, &key), &[v, r, f]), None);
+    }
+
+    #[test]
+    fn backup_words_round_trip() {
+        // Official BIP39 vector for 32 zero bytes.
+        let zero = format!("{}art", "abandon ".repeat(23));
+        assert_eq!(seed_to_words(&[0; 32]), zero);
+        let seed: [u8; 32] = core::array::from_fn(|i| (i * 37 + 200) as u8);
+        let words = seed_to_words(&seed);
+        assert_eq!(parse_backup(&words), Ok(seed));
+        assert_eq!(parse_backup(&format!("\n {} ", words.to_uppercase().replace(' ', "\n  "))), Ok(seed));
+        let hex: String = seed.iter().map(|b| format!("{b:02X}")).collect();
+        assert_eq!(parse_backup(&hex), Ok(seed));
+        // Bad checksum, unknown word, valid 12-word phrase, short hex.
+        assert!(parse_backup(&"abandon ".repeat(24)).is_err());
+        assert!(parse_backup(&zero.replace("art", "zzzz")).is_err());
+        assert!(parse_backup(&format!("{}about", "abandon ".repeat(11))).is_err());
+        assert!(parse_backup(&hex[..62]).is_err());
     }
 
     #[test]

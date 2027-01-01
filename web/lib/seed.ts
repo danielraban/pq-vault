@@ -10,13 +10,6 @@ const ITERATIONS = 600_000;
 const b64 = (b: Uint8Array) => btoa(String.fromCharCode(...b));
 const unb64 = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 
-export const toHex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
-export function fromHex(s: string): Uint8Array {
-  const clean = s.trim().toLowerCase();
-  if (!/^[0-9a-f]{64}$/.test(clean)) throw new Error("backup must be 64 hex characters");
-  return Uint8Array.from(clean.match(/../g)!, (h) => parseInt(h, 16));
-}
-
 async function aesKey(pass: string, salt: Uint8Array) {
   const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(pass), "PBKDF2", false, ["deriveKey"]);
   return crypto.subtle.deriveKey(
