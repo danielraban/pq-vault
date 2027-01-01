@@ -1,0 +1,208 @@
+// The safe client. Every spend runs the same steps in the same order: check
+// the request, check what the key already signed on-chain, commit the key in
+// the ledger, and only then sign.
+import { address, getBase64Encoder, type Address } from "@solana/kit";
+import {
+  closeIx,
+  createRpc,
+  DEVNET,
+  isOpenVault,
+  MAX_INDEX,
+  OPEN_CU,
+  openIx,
+  requestDigest,
+  sendTransaction,
+  signedOnChain,
+  SPEND_CU,
+  splitIx,
+  transferIx,
+  VAULT_LEN,
+  vaultAddress,
+  type Sent,
+  type VaultRpc,
+} from "./chain.js";
+import { VaultError } from "./error.js";
+import type { Ledger, SpendRecord } from "./ledger.js";
+import type { Payer } from "./payer.js";
+import { loadSigner } from "./signer.js";
+
+export type VaultClientOptions = {
+  /** The 32-byte seed that derives every vault key. */
+  seed: Uint8Array;
+  /** Durable record of what each key signed. Every client of this seed must share it. */
+  ledger: Ledger;
+  /** Default: public devnet, which is rate limited. */
+  rpcUrl?: string;
+  /** Your own kit RPC, used instead of `rpcUrl`. */
+  rpc?: VaultRpc;
+  programId?: Address;
+  /** Wallet Standard chain id passed to the payer. */
+  chain?: `solana:${string}`;
+};
+
+/** An open vault. `lamports` is what a spend may move: the balance above the
+ * rent that stays behind. `pending` is set once its key is committed. */
+export type Vault = { index: number; address: Address; lamports: bigint; pending?: SpendRecord };
+
+export type VaultClient = {
+  /** Address of vault `index`. */
+  address(index: number): Address;
+  /** Every open vault, and the index the next new vault will use. */
+  scan(): Promise<{ open: Vault[]; next: number }>;
+  /** Open the next fresh vault and deposit `lamports` into it. */
+  open(o: { payer: Payer; lamports: bigint }): Promise<Sent & { index: number }>;
+  /** Send from a vault. The rest moves to a new vault, `change`, and the old
+   * one is spent for good. Calling again with the same recipient and amount
+   * resumes a send that did not confirm. */
+  send(o: { index: number; to: Address; lamports: bigint; payer: Payer }): Promise<Sent & { change: number }>;
+  /** Send a vault's whole balance and spend it. Safe to call again. */
+  withdraw(o: { index: number; to: Address; payer: Payer }): Promise<Sent>;
+  /** The request this vault's key is committed to, if any. */
+  pending(index: number): Promise<SpendRecord | undefined>;
+  /** Send the pending request again, exactly as recorded. */
+  retry(o: { index: number; payer: Payer }): Promise<Sent>;
+};
+
+const BATCH = 100;
+
+export async function createVaultClient(options: VaultClientOptions): Promise<VaultClient> {
+  const { ledger, programId = DEVNET.programId, chain = DEVNET.chain, rpcUrl = DEVNET.rpcUrl } = options;
+  if (options.seed?.length !== 32) throw new TypeError("seed must be 32 bytes");
+  if (!ledger) throw new TypeError("a ledger is required: without it a key could sign twice and be forged");
+  const seed = options.seed.slice();
+  const rpc = options.rpc ?? createRpc(rpcUrl);
+  await loadSigner();
+
+  const at = (index: number) => vaultAddress(seed, index, programId);
+  let rentCache: bigint | undefined;
+  const vaultRent = async () => (rentCache ??= await rpc.getMinimumBalanceForRentExemption(VAULT_LEN).send());
+
+  const accounts = async (addresses: Address[]) => {
+    const { value } = await rpc.getMultipleAccounts(addresses, { encoding: "base64", commitment: "confirmed" }).send();
+    return value.map((a) => {
+      if (!a) return null;
+      const open = isOpenVault(a.owner, getBase64Encoder().encode(a.data[0]), programId);
+      // Anyone can send lamports to an unopened address; that is not a spent vault.
+      return { lamports: a.lamports, executable: a.executable, open, spent: a.owner === programId && !open };
+    });
+  };
+
+  const digestOf = (vault: Address, r: SpendRecord) =>
+    r.op === "split"
+      ? requestDigest(programId, vault, false, BigInt(r.lamports), r.to, at(r.refund))
+      : requestDigest(programId, vault, true, 0n, r.to, null);
+
+  // One state-changing call at a time, so two calls cannot pick the same
+  // fresh index.
+  let tail: Promise<unknown> = Promise.resolve();
+  const exclusive = <T>(fn: () => Promise<T>): Promise<T> => {
+    const run = tail.then(fn);
+    tail = run.catch(() => {});
+    return run;
+  };
+
+  /**
+   * Walk indices from 0 in batches. An open vault holds a key; a spent one is
+   * a tombstone that can never reopen; no account means the key never held
+   * funds. The first index with no account and no ledger entry is where the
+   * next vault goes. Only the seed and current account state are needed.
+   */
+  async function scan() {
+    const open: Vault[] = [];
+    const rent = await vaultRent();
+    for (let start = 0; start < MAX_INDEX; start += BATCH) {
+      const addrs = Array.from({ length: BATCH }, (_, i) => at(start + i));
+      const found = await accounts(addrs);
+      for (let i = 0; i < BATCH; i++) {
+        const acct = found[i];
+        if (!acct) {
+          if (!(await ledger.get(addrs[i]))) return { open, next: start + i };
+        } else if (acct.open) {
+          open.push({ index: start + i, address: addrs[i], lamports: acct.lamports - rent, pending: await ledger.get(addrs[i]) });
+        }
+      }
+    }
+    throw new VaultError("NO_FRESH_KEY", `no fresh key below index ${MAX_INDEX}`);
+  }
+
+  /**
+   * Check a spend fully, commit the key to it, then sign and send. Nothing is
+   * recorded or signed for a request the program would reject, since even a
+   * failed transaction makes its signature public.
+   */
+  async function spend(index: number, record: SpendRecord, payer: Payer): Promise<Sent> {
+    const vault = at(index);
+    const to = address(record.to);
+    const refund = record.op === "split" ? at(record.refund) : null;
+    if (to === vault || to === refund) throw new VaultError("INVALID_RECIPIENT", "recipient cannot be the vault or its change vault");
+
+    const [rent, minNew, [acct, toAcct, refundAcct]] = await Promise.all([
+      vaultRent(),
+      rpc.getMinimumBalanceForRentExemption(0n).send(),
+      accounts(refund ? [vault, to, refund] : [vault, to]),
+    ]);
+    if (acct?.spent) throw new VaultError("VAULT_SPENT", `vault ${index} is already spent`);
+    if (!acct?.open) throw new VaultError("VAULT_NOT_OPEN", `vault ${index} is not open`);
+    const balance = acct.lamports - rent;
+    const amount = record.op === "split" ? BigInt(record.lamports) : balance;
+    if (amount <= 0n) throw new VaultError("INVALID_AMOUNT", "amount must be more than 0");
+    if (amount > balance) throw new VaultError("INSUFFICIENT_FUNDS", `vault ${index} holds ${sol(balance)} SOL`);
+    if (toAcct?.executable) throw new VaultError("RECIPIENT_IS_PROGRAM", `${to} is a program; SOL sent there is lost`);
+    if (!toAcct && amount < minNew) {
+      throw new VaultError("BELOW_RENT_MINIMUM", `${to} is a new account and needs at least ${sol(minNew)} SOL`);
+    }
+    if (refundAcct?.spent) {
+      throw new VaultError("CHANGE_VAULT_SPENT", "the change vault of this request is already spent, so it can never succeed");
+    }
+
+    const digest = digestOf(vault, record);
+    const prior = await ledger.get(vault);
+    if (prior && digestOf(vault, prior) !== digest) throw committed(index);
+    if ((await signedOnChain(rpc, seed, index, programId)).some((d) => d !== digest)) {
+      throw new VaultError("KEY_COMMITTED", `the key of vault ${index} signed a different request on-chain; refusing so it cannot be forged`);
+    }
+    // The stored record decides, not ours: another process may have won.
+    if (digestOf(vault, await ledger.putIfAbsent(vault, record)) !== digest) throw committed(index);
+
+    if (record.op === "close") return sendTransaction(rpc, payer, chain, SPEND_CU, [closeIx(seed, index, to, programId)]);
+    // Open the change vault in its own transaction so the spend fits in 1232 bytes.
+    if (!refundAcct?.open) await sendTransaction(rpc, payer, chain, OPEN_CU, [openIx(seed, record.refund, payer.address, programId)]);
+    return sendTransaction(rpc, payer, chain, SPEND_CU, [splitIx(seed, index, amount, to, record.refund, programId)]);
+  }
+
+  return {
+    address: at,
+    scan,
+    pending: async (index) => ledger.get(at(index)),
+    open: ({ payer, lamports }) =>
+      exclusive(async () => {
+        if (lamports < 0n) throw new VaultError("INVALID_AMOUNT", "deposit cannot be negative");
+        const { next: index } = await scan();
+        const ixs = [openIx(seed, index, payer.address, programId)];
+        if (lamports > 0n) ixs.push(transferIx(payer.address, at(index), lamports));
+        return { index, ...(await sendTransaction(rpc, payer, chain, OPEN_CU, ixs)) };
+      }),
+    send: ({ index, to, lamports, payer }) =>
+      exclusive(async () => {
+        const prior = await ledger.get(at(index));
+        const same = prior?.op === "split" && prior.to === to && BigInt(prior.lamports) === lamports;
+        if (prior && !same) throw committed(index);
+        const change = same ? prior.refund : (await scan()).next;
+        const sent = await spend(index, { op: "split", lamports: lamports.toString(), to, refund: change }, payer);
+        return { change, ...sent };
+      }),
+    withdraw: ({ index, to, payer }) => exclusive(() => spend(index, { op: "close", to }, payer)),
+    retry: ({ index, payer }) =>
+      exclusive(async () => {
+        const record = await ledger.get(at(index));
+        if (!record) throw new VaultError("NOTHING_PENDING", `vault ${index} has no pending request`);
+        return spend(index, record, payer);
+      }),
+  };
+}
+
+/** Lamports as SOL, for messages. */
+const sol = (l: bigint) => `${l / 10n ** 9n}.${(l % 10n ** 9n).toString().padStart(9, "0")}`.replace(/\.?0+$/, "");
+
+const committed = (index: number) =>
+  new VaultError("KEY_COMMITTED", `the key of vault ${index} already signed a different request; refusing so it cannot be forged`);

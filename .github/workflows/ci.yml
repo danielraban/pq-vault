@@ -18,6 +18,20 @@ jobs:
       - run: cargo build-sbf --manifest-path program/Cargo.toml
       - run: cargo test --workspace -- --nocapture
 
+  # On Node 20, the oldest line the SDK supports.
+  sdk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: npm run check -w sdk
+      - run: npm test -w sdk
+      - run: npm run test:package -w sdk
+
   web:
     runs-on: ubuntu-latest
     defaults:
@@ -29,7 +43,6 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: web/package-lock.json
       - run: npm ci
       - run: npm test
       - run: npm run lint
@@ -62,10 +75,10 @@ jobs:
           echo "deployed $deployed"
           [ -n "$built" ] && [ "$built" = "$deployed" ]
 
-  # Real transactions on devnet, about 0.0024 SOL of locked rent per run.
+  # Real transactions on devnet, about 0.005 SOL of locked rent per run.
   e2e:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [rust, web]
+    needs: [rust, sdk, web]
     runs-on: ubuntu-latest
     concurrency: devnet-e2e
     defaults:
@@ -77,10 +90,13 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: web/package-lock.json
       - run: npm ci
       - run: npx playwright install --with-deps chromium
       - run: npm run build
       - run: npm run e2e
         env:
           E2E_PAYER: ${{ secrets.E2E_PAYER }}
+      - run: node examples/node.ts
+        working-directory: sdk
+        env:
+          PAYER: ${{ secrets.E2E_PAYER }}

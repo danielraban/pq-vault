@@ -1,0 +1,61 @@
+{
+  "name": "@pq-vault/sdk",
+  "version": "0.1.0",
+  "description": "Post-quantum SOL vaults on Solana: open, send and withdraw with one-time hash-based signatures. Unaudited, devnet only.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/danielraban/pq-vault.git",
+    "directory": "sdk"
+  },
+  "homepage": "https://vault.daniel.london",
+  "keywords": [
+    "solana",
+    "post-quantum",
+    "winternitz",
+    "vault"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20.18.0"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./node": {
+      "types": "./dist/node.d.ts",
+      "default": "./dist/node.js"
+    },
+    "./unsafe": {
+      "types": "./dist/unsafe.d.ts",
+      "default": "./dist/unsafe.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "wasm": "sh scripts/wasm.sh",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && cp -R src/wasm/pq_vault_core.js src/wasm/pq_vault_core.d.ts dist/wasm/",
+    "prepare": "npm run build",
+    "check": "tsc --noEmit",
+    "test": "vitest run",
+    "test:package": "sh scripts/test-package.sh"
+  },
+  "dependencies": {
+    "@solana/wallet-standard-features": "1.5.0",
+    "@wallet-standard/base": "1.1.1"
+  },
+  "peerDependencies": {
+    "@solana/kit": "^8.7.0"
+  },
+  "devDependencies": {
+    "@solana/kit": "8.7.0",
+    "@types/node": "24.19.5",
+    "typescript": "5.9.3",
+    "vitest": "4.1.12"
+  }
+}

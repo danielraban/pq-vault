@@ -31,7 +31,7 @@ const phases: { id: string; label: string; title: string; items: Item[] }[] = [
       { title: "Independent security audit", why: "Program, interface and client crates, including key derivation.", status: "planned" },
       { title: "Retry-safe keys (XMSS)", why: "solana-xmss gives 256 signatures per key, so a failed tx never strands a vault.", status: "planned" },
       { title: "Mnemonic backup", why: "24 BIP39 words instead of 64 hex characters.", status: "done" },
-      { title: "Verifiable build and CI smoke test", why: "solana-verify for the binary; a devnet open, split and close on every push.", status: "progress" },
+      { title: "Verifiable build and CI smoke test", why: "solana-verify for the binary; a devnet open, split and close on every push.", status: "done" },
     ],
   },
   {
@@ -42,7 +42,7 @@ const phases: { id: string; label: string; title: string; items: Item[] }[] = [
       { title: "Frozen mainnet deploy", why: "Upgrade authority burned with --final; small amounts first.", status: "planned" },
       { title: "Offline and hardware signing", why: "Keep the seed off the internet entirely.", status: "planned" },
       { title: "SPL token vaults", why: "Post-quantum custody for tokens, not just SOL.", status: "planned" },
-      { title: "TypeScript SDK", why: "So other apps can hold funds in post-quantum vaults.", status: "planned" },
+      { title: "TypeScript SDK", why: "So other apps can hold funds in post-quantum vaults.", status: "progress" },
       { title: "WOTS-guarded upgrade authority", why: "For programs that must stay upgradeable without an Ed25519 key.", status: "planned" },
     ],
   },
