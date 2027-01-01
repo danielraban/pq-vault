@@ -20,9 +20,20 @@ export function loadSigner(): Promise<void> {
 /** A new random 32-byte seed. It controls every vault it derives: back it up. */
 export const newSeed = (): Uint8Array => crypto.getRandomValues(new Uint8Array(32));
 
+/** WASM would turn a 32-character string into mostly zero bytes, a seed that
+ * anyone can guess. TypeScript stops that; plain JavaScript does not. */
+export function checkSeed(seed: Uint8Array): void {
+  if (Object.prototype.toString.call(seed) !== "[object Uint8Array]" || seed.length !== 32) {
+    throw new TypeError("seed must be a Uint8Array of 32 bytes");
+  }
+}
+
 /** The seed as 24 BIP39 words. They encode the seed itself and are not a
  * Phantom or Solflare phrase. Needs `loadSigner()`. */
-export const seedToWords = (seed: Uint8Array): string => wasm.seed_to_words(seed);
+export function seedToWords(seed: Uint8Array): string {
+  checkSeed(seed);
+  return wasm.seed_to_words(seed);
+}
 
 /** Read a seed backup: 24 words or 64 hex characters. Throws on a typo that
  * breaks the checksum. Needs `loadSigner()`. */

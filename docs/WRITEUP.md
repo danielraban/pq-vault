@@ -198,6 +198,13 @@ The seed backup is 24 BIP39 English words. They encode the 32-byte seed itself (
 - **Requests are compared by digest,** the same 32 bytes the program checks, and not by their text.
 - **Raw signing is a separate import,** `@pq-vault/sdk/unsafe`. It has no ledger and no history check.
 
+A code review before the first push found eight problems in the SDK and its use by the site; all are fixed, and six have regression tests (not the directory sync or the cross-tab lock). The ones worth knowing:
+
+- A pending send now reserves its change index. Before, a later open or send could take that index, and spending it locked the first vault for good.
+- The history check also reads inner instructions and lookup-table accounts, and refuses if the RPC does not report them.
+- `open` accepts the index to open, so repeating a call that timed out cannot deposit twice.
+- The site converts old ledger entries under the same lock the ledger uses, so one tab cannot erase a record another tab just wrote.
+
 The ledger stores amounts in lamports. Entries that the website wrote earlier used SOL text; the site converts them when a seed is unlocked and drops none.
 
 ### Storage

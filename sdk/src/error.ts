@@ -6,7 +6,12 @@ export type VaultErrorCode =
   | "VAULT_NOT_OPEN"
   /** Often means an earlier try did land. */
   | "VAULT_SPENT"
+  /** Often means an earlier `open` of this index did land. */
+  | "VAULT_ALREADY_OPEN"
   | "CHANGE_VAULT_SPENT"
+  /** Another vault's pending send needs this index. Retry that send first. */
+  | "CHANGE_VAULT_RESERVED"
+  | "INVALID_INDEX"
   | "INVALID_AMOUNT"
   | "INSUFFICIENT_FUNDS"
   | "INVALID_RECIPIENT"

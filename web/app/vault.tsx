@@ -33,9 +33,13 @@ const sendLabel = (index: number, sol: string, to: string) => `send ${sol} SOL f
 const closeLabel = (index: number, to: string) => `close vault ${index} to ${short(to)}`;
 
 /** The SDK client for `seed`, with this site's ledger. */
-function connectVaults(seed: Uint8Array): Promise<VaultClient> {
-  const old = localStorage.getItem(LEDGER_KEY);
-  if (old !== null) localStorage.setItem(LEDGER_KEY, migrateLedger(old));
+async function connectVaults(seed: Uint8Array): Promise<VaultClient> {
+  // Under the SDK ledger's own lock: another tab may be writing a record.
+  await navigator.locks.request(LEDGER_KEY, () => {
+    const old = localStorage.getItem(LEDGER_KEY);
+    const migrated = old && migrateLedger(old);
+    if (migrated && migrated !== old) localStorage.setItem(LEDGER_KEY, migrated);
+  });
   return createVaultClient({ seed, ledger: localStorageLedger(LEDGER_KEY), ...NETWORK });
 }
 
@@ -87,7 +91,7 @@ export function VaultApp() {
   };
 
   const open = (sol: string) =>
-    run(`open vault ${fresh} with ${sol} SOL`, async () => vaults!.open({ payer: payer(), lamports: toLamports(sol) }));
+    run(`open vault ${fresh} with ${sol} SOL`, async () => vaults!.open({ index: fresh, payer: payer(), lamports: toLamports(sol) }));
 
   const send = (v: Vault, sol: string, to: Address) =>
     run(sendLabel(v.index, sol, to), async () => vaults!.send({ index: v.index, to: address(to), lamports: toLamports(sol), payer: payer() }));

@@ -19,7 +19,8 @@ import { fileLedger, keypairPayer } from "@pq-vault/sdk/node";
 const payer = await keypairPayer(keypairBytes); // 64 bytes; pays fees and deposits
 const vaults = await createVaultClient({ seed, ledger: fileLedger("./ledger") });
 
-const { index } = await vaults.open({ payer, lamports: 20_000_000n });
+const { next: index } = await vaults.scan();
+await vaults.open({ index, payer, lamports: 20_000_000n });
 const { change } = await vaults.send({ index, to, lamports: 5_000_000n, payer });
 await vaults.withdraw({ index: change, to, payer });
 ```
@@ -49,7 +50,9 @@ What follows from the rule:
 
 - After a failed or unconfirmed spend, only the **same** request can be sent again. Call `send` or `withdraw` with the same arguments, or `retry({ index, payer })`. Anything else throws `KEY_COMMITTED`.
 - `send` spends the whole vault. The rest moves to a new vault, whose index is returned as `change`.
-- Finish a pending send before you spend its change vault. Otherwise that send can never succeed and its funds stay locked.
+- A pending send reserves its change vault. Until you retry that send, `open` and spends from that vault throw `CHANGE_VAULT_RESERVED`.
+- `open` signs nothing with a vault key, so the rule does not cover it. Pass `index`, and repeat with the same `index` if a call fails: a vault opens only once, so you cannot deposit twice. Without `index`, every call opens another vault.
+- The `pq-vault` CLI keeps its own ledger in another format. Do not spend from one seed with both.
 - Do not deposit into a vault that has a `pending` request.
 
 ## API
@@ -59,7 +62,7 @@ What follows from the rule:
 | Method | What it does |
 |---|---|
 | `scan()` | Open vaults with balance and `pending` request, and the `next` fresh index |
-| `open({ payer, lamports })` | Open the next vault and deposit; returns its `index` |
+| `open({ payer, lamports, index? })` | Open the next vault and deposit; returns its `index` |
 | `send({ index, to, lamports, payer })` | Send; the rest goes to vault `change` |
 | `withdraw({ index, to, payer })` | Send everything |
 | `pending(index)` | The request the key is committed to, if any |
@@ -78,7 +81,9 @@ Checks and failed transactions throw a `VaultError` with a `code`. RPC, wallet a
 |---|---|
 | `KEY_COMMITTED` | The key already has a different request. Do not work around this |
 | `HISTORY_UNREADABLE` | The RPC cannot show what the key signed, so the client will not sign |
-| `TRANSACTION_FAILED`, `NOT_CONFIRMED` | Send the same request again. `VAULT_SPENT` on the second try means the first one landed |
+| `TRANSACTION_FAILED`, `NOT_CONFIRMED` | Make the same call again, with the same `index` for `open`. `VAULT_SPENT` or `VAULT_ALREADY_OPEN` on the second try means the first one landed |
+| `VAULT_ALREADY_OPEN`, `INVALID_INDEX` | `open` got an index that is not the next one |
+| `CHANGE_VAULT_RESERVED` | Retry the pending send named in the message first |
 | `VAULT_SPENT`, `VAULT_NOT_OPEN`, `CHANGE_VAULT_SPENT` | The vault cannot make this spend |
 | `INVALID_AMOUNT`, `INSUFFICIENT_FUNDS`, `BELOW_RENT_MINIMUM` | Change the amount |
 | `INVALID_RECIPIENT`, `RECIPIENT_IS_PROGRAM` | Change the recipient |
@@ -99,7 +104,7 @@ const ledger: Ledger = {
 
 ## Raw builders
 
-`@pq-vault/sdk/unsafe` exports `openIx`, `splitIx`, `closeIx`, `requestDigest`, `signedOnChain` and `vaultAddress` for custom transactions. `splitIx` and `closeIx` sign immediately, with **no ledger and no history check**. A mistake here can lose a user's funds. Read the comment at the top of that module before you use it.
+`@pq-vault/sdk/unsafe` exports `openIx`, `splitIx`, `closeIx`, `requestDigest`, `signedOnChain` and `vaultAddress` for custom transactions. `splitIx` and `closeIx` sign immediately, with **no ledger and no history check**. If another program only forwards a signature and fails before it calls the vault program, no history check can see that signature. A mistake here can lose a user's funds. Read the comment at the top of that module before you use it.
 
 ## License
 

@@ -10,6 +10,7 @@ import {
   createTransactionMessage,
   getAddressDecoder,
   getAddressEncoder,
+  getBase58Encoder,
   getBase64Decoder,
   getBase64Encoder,
   getCompiledTransactionMessageDecoder,
@@ -28,7 +29,7 @@ import {
 } from "@solana/kit";
 import { VaultError } from "./error.js";
 import type { Payer } from "./payer.js";
-import { wasm } from "./signer.js";
+import { checkSeed, wasm } from "./signer.js";
 
 /** The live devnet deployment. There is no mainnet deployment. */
 export const DEVNET = {
@@ -80,6 +81,7 @@ function u64(n: bigint): bigint {
 
 /** Vault address for key `index`. */
 export function vaultAddress(seed: Uint8Array, index: number, program: Address = DEVNET.programId): Address {
+  checkSeed(seed);
   if (!Number.isInteger(index) || index < 0 || index >= 2 ** 32) throw new TypeError("vault index must be an integer from 0");
   return getAddressDecoder().decode(wasm.vault_for(seed, index, bytes(program)).subarray(41, 73));
 }
@@ -124,11 +126,26 @@ async function verifiedInTx(rpc: VaultRpc, seed: Uint8Array, index: number, prog
   const msg = getCompiledTransactionMessageDecoder().decode(getTransactionDecoder().decode(wire).messageBytes);
   // Legacy and v0 messages carry `instructions`; every vault spend is one of these.
   if (!("instructions" in msg)) throw new VaultError("HISTORY_UNREADABLE", `unsupported message version in ${signature}; refusing to sign`);
+  // A spend can also sit in a call from another program, or name accounts
+  // through a lookup table. Without that metadata we cannot tell.
+  const { innerInstructions, loadedAddresses } = tx.meta ?? {};
+  if (!innerInstructions) throw new VaultError("HISTORY_UNREADABLE", `no inner instructions recorded for ${signature}; refusing to sign`);
+  const addresses = [...msg.staticAccounts, ...(loadedAddresses?.writable ?? []), ...(loadedAddresses?.readonly ?? [])];
+  const resolve = (i: number): Address => {
+    if (!addresses[i]) throw new VaultError("HISTORY_UNREADABLE", `could not resolve an account of ${signature}; refusing to sign`);
+    return addresses[i];
+  };
+  const calls = [
+    ...msg.instructions.map((ix) => ({ program: ix.programAddressIndex, accounts: ix.accountIndices ?? [], data: ix.data ?? new Uint8Array() })),
+    ...innerInstructions.flatMap(({ instructions }) =>
+      instructions.map((ix) => ({ program: ix.programIdIndex, accounts: ix.accounts, data: getBase58Encoder().encode(ix.data) })),
+    ),
+  ];
   const out: string[] = [];
-  for (const ix of msg.instructions) {
-    if (msg.staticAccounts[ix.programAddressIndex] !== program) continue;
-    const keys = new Uint8Array((ix.accountIndices ?? []).flatMap((i: number) => (msg.staticAccounts[i] ? [...bytes(msg.staticAccounts[i])] : [])));
-    const d = wasm.signed_digest(seed, index, bytes(program), (ix.data ?? new Uint8Array()) as Uint8Array, keys);
+  for (const call of calls) {
+    if (resolve(call.program) !== program) continue;
+    const keys = new Uint8Array(call.accounts.flatMap((i) => [...bytes(resolve(i))]));
+    const d = wasm.signed_digest(seed, index, bytes(program), call.data as Uint8Array, keys);
     if (d.length === 32) out.push(toHex(d));
   }
   return out;
@@ -230,7 +247,11 @@ export async function sendTransaction(rpc: VaultRpc, payer: Payer, chain: `solan
   const signature = await rpc.sendTransaction(wire, { encoding: "base64", preflightCommitment: "confirmed" }).send();
   await confirm(rpc, signature);
   const ms = Math.round(performance.now() - t0);
-  const info = await rpc.getTransaction(signature, { commitment: "confirmed", encoding: "base64", maxSupportedTransactionVersion: 0 }).send();
+  // It has landed. Failing to read its cost must not look like a failed send.
+  const info = await rpc
+    .getTransaction(signature, { commitment: "confirmed", encoding: "base64", maxSupportedTransactionVersion: 0 })
+    .send()
+    .catch(() => null);
   return { signature, computeUnits: info?.meta?.computeUnitsConsumed ?? null, ms };
 }
 

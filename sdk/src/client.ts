@@ -24,7 +24,7 @@ import {
 import { VaultError } from "./error.js";
 import type { Ledger, SpendRecord } from "./ledger.js";
 import type { Payer } from "./payer.js";
-import { loadSigner } from "./signer.js";
+import { checkSeed, loadSigner } from "./signer.js";
 
 export type VaultClientOptions = {
   /** The 32-byte seed that derives every vault key. */
@@ -49,8 +49,11 @@ export type VaultClient = {
   address(index: number): Address;
   /** Every open vault, and the index the next new vault will use. */
   scan(): Promise<{ open: Vault[]; next: number }>;
-  /** Open the next fresh vault and deposit `lamports` into it. */
-  open(o: { payer: Payer; lamports: bigint }): Promise<Sent & { index: number }>;
+  /** Open the next fresh vault and deposit `lamports` into it. Pass `index`
+   * (the `next` from `scan`) to make a repeat safe: a vault opens only once,
+   * so a second try cannot deposit twice. Without it, every call opens
+   * another vault. */
+  open(o: { payer: Payer; lamports: bigint; index?: number }): Promise<Sent & { index: number }>;
   /** Send from a vault. The rest moves to a new vault, `change`, and the old
    * one is spent for good. Calling again with the same recipient and amount
    * resumes a send that did not confirm. */
@@ -64,10 +67,12 @@ export type VaultClient = {
 };
 
 const BATCH = 100;
+/** Stop scanning after this many unopened indices at the end of a batch. */
+const GAP = 20;
 
 export async function createVaultClient(options: VaultClientOptions): Promise<VaultClient> {
   const { ledger, programId = DEVNET.programId, chain = DEVNET.chain, rpcUrl = DEVNET.rpcUrl } = options;
-  if (options.seed?.length !== 32) throw new TypeError("seed must be 32 bytes");
+  checkSeed(options.seed);
   if (!ledger) throw new TypeError("a ledger is required: without it a key could sign twice and be forged");
   const seed = options.seed.slice();
   const rpc = options.rpc ?? createRpc(rpcUrl);
@@ -103,34 +108,48 @@ export async function createVaultClient(options: VaultClientOptions): Promise<Va
 
   /**
    * Walk indices from 0 in batches. An open vault holds a key; a spent one is
-   * a tombstone that can never reopen; no account means the key never held
-   * funds. The first index with no account and no ledger entry is where the
-   * next vault goes. Only the seed and current account state are needed.
+   * a tombstone that can never reopen; anything else never held a key, even
+   * if someone already sent SOL to its address. The next vault goes to the
+   * first such index that no ledger entry or pending send (`reserved`, change
+   * index to sending index) has claimed. Claimed indices leave gaps, so the
+   * walk goes on past the first free one.
    */
-  async function scan() {
+  async function survey() {
     const open: Vault[] = [];
+    const reserved = new Map<number, number>();
+    let next: number | undefined;
     const rent = await vaultRent();
     for (let start = 0; start < MAX_INDEX; start += BATCH) {
       const addrs = Array.from({ length: BATCH }, (_, i) => at(start + i));
       const found = await accounts(addrs);
-      for (let i = 0; i < BATCH; i++) {
-        const acct = found[i];
-        if (!acct) {
-          if (!(await ledger.get(addrs[i]))) return { open, next: start + i };
-        } else if (acct.open) {
-          open.push({ index: start + i, address: addrs[i], lamports: acct.lamports - rent, pending: await ledger.get(addrs[i]) });
+      for (const [i, acct] of found.entries()) {
+        const index = start + i;
+        if (acct?.open) {
+          const pending = await ledger.get(addrs[i]);
+          if (pending?.op === "split") reserved.set(pending.refund, index);
+          open.push({ index, address: addrs[i], lamports: acct.lamports - rent, pending });
+        } else if (!acct?.spent && next === undefined && !reserved.has(index) && !(await ledger.get(addrs[i]))) {
+          next = index;
         }
       }
+      if (next !== undefined && !found.slice(-GAP).some((a) => a?.open || a?.spent)) return { open, next, reserved };
     }
     throw new VaultError("NO_FRESH_KEY", `no fresh key below index ${MAX_INDEX}`);
   }
+
+  const notReserved = (reserved: Map<number, number>, index: number) => {
+    const by = reserved.get(index);
+    if (by !== undefined && by !== index) {
+      throw new VaultError("CHANGE_VAULT_RESERVED", `vault ${index} is the change vault of the pending send from vault ${by}; retry that first`);
+    }
+  };
 
   /**
    * Check a spend fully, commit the key to it, then sign and send. Nothing is
    * recorded or signed for a request the program would reject, since even a
    * failed transaction makes its signature public.
    */
-  async function spend(index: number, record: SpendRecord, payer: Payer): Promise<Sent> {
+  async function spend(index: number, record: SpendRecord, payer: Payer, reserved: Map<number, number>): Promise<Sent> {
     const vault = at(index);
     const to = address(record.to);
     const refund = record.op === "split" ? at(record.refund) : null;
@@ -155,6 +174,9 @@ export async function createVaultClient(options: VaultClientOptions): Promise<Va
       throw new VaultError("CHANGE_VAULT_SPENT", "the change vault of this request is already spent, so it can never succeed");
     }
 
+    // Spending it would leave that send with nowhere to put its change, ever.
+    notReserved(reserved, index);
+
     const digest = digestOf(vault, record);
     const prior = await ledger.get(vault);
     if (prior && digestOf(vault, prior) !== digest) throw committed(index);
@@ -172,12 +194,22 @@ export async function createVaultClient(options: VaultClientOptions): Promise<Va
 
   return {
     address: at,
-    scan,
+    async scan() {
+      const { open, next } = await survey();
+      return { open, next };
+    },
     pending: async (index) => ledger.get(at(index)),
-    open: ({ payer, lamports }) =>
+    open: ({ payer, lamports, index: wanted }) =>
       exclusive(async () => {
         if (lamports < 0n) throw new VaultError("INVALID_AMOUNT", "deposit cannot be negative");
-        const { next: index } = await scan();
+        const { open, next, reserved } = await survey();
+        const index = wanted ?? next;
+        if (index !== next) {
+          notReserved(reserved, index);
+          if (open.some((v) => v.index === index)) throw new VaultError("VAULT_ALREADY_OPEN", `vault ${index} is already open; an earlier try may have landed`);
+          if (index > next || !Number.isInteger(index) || index < 0) throw new VaultError("INVALID_INDEX", `the next vault to open is ${next}`);
+          throw new VaultError("VAULT_SPENT", `the key of vault ${index} is already used`);
+        }
         const ixs = [openIx(seed, index, payer.address, programId)];
         if (lamports > 0n) ixs.push(transferIx(payer.address, at(index), lamports));
         return { index, ...(await sendTransaction(rpc, payer, chain, OPEN_CU, ixs)) };
@@ -187,16 +219,17 @@ export async function createVaultClient(options: VaultClientOptions): Promise<Va
         const prior = await ledger.get(at(index));
         const same = prior?.op === "split" && prior.to === to && BigInt(prior.lamports) === lamports;
         if (prior && !same) throw committed(index);
-        const change = same ? prior.refund : (await scan()).next;
-        const sent = await spend(index, { op: "split", lamports: lamports.toString(), to, refund: change }, payer);
+        const { next, reserved } = await survey();
+        const change = same ? prior.refund : next;
+        const sent = await spend(index, { op: "split", lamports: lamports.toString(), to, refund: change }, payer, reserved);
         return { change, ...sent };
       }),
-    withdraw: ({ index, to, payer }) => exclusive(() => spend(index, { op: "close", to }, payer)),
+    withdraw: ({ index, to, payer }) => exclusive(async () => spend(index, { op: "close", to }, payer, (await survey()).reserved)),
     retry: ({ index, payer }) =>
       exclusive(async () => {
         const record = await ledger.get(at(index));
         if (!record) throw new VaultError("NOTHING_PENDING", `vault ${index} has no pending request`);
-        return spend(index, record, payer);
+        return spend(index, record, payer, (await survey()).reserved);
       }),
   };
 }

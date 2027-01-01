@@ -37,7 +37,8 @@ export function parseRecord(text: string): SpendRecord {
 }
 
 /** A ledger in the browser's localStorage, safe across tabs (Web Locks).
- * Clearing site data deletes it. */
+ * Clearing site data deletes it. Its lock is named `key`: take that lock
+ * before you write the item yourself. */
 export function localStorageLedger(key = `pq-vault/ledger/${DEVNET.programId}`): Ledger {
   const all = (): Record<string, string> => JSON.parse(localStorage.getItem(key) ?? "{}");
   const read = (vault: Address) => {

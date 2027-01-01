@@ -25,7 +25,8 @@ console.log("demo seed:", seedToWords(seed));
 
 const log = (what: string, s: Sent) => console.log(`${what}: ${s.signature} ${s.computeUnits} CU ${s.ms} ms`);
 
-const opened = await vaults.open({ payer, lamports: 20_000_000n });
+const { next } = await vaults.scan();
+const opened = await vaults.open({ index: next, payer, lamports: 20_000_000n });
 log(`open vault ${opened.index}`, opened);
 
 const sent = await vaults.send({ index: opened.index, to: payer.address, lamports: 5_000_000n, payer });

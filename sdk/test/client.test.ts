@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   generateKeyPairSigner,
+  getBase58Decoder,
   getBase64Decoder,
   getBase64Encoder,
   getCompiledTransactionMessageDecoder,
@@ -13,8 +14,9 @@ import {
   type Signature,
 } from "@solana/kit";
 import { beforeEach, describe, expect, test, vi } from "vitest";
-import { createVaultClient, DEVNET, localStorageLedger, parseRecord, type Ledger, type Payer, type SpendRecord, type VaultRpc } from "../src/index.js";
+import { createVaultClient, DEVNET, localStorageLedger, parseRecord, seedToWords, type Ledger, type Payer, type SpendRecord, type VaultRpc } from "../src/index.js";
 import { fileLedger } from "../src/node.js";
+import { closeIx, vaultAddress } from "../src/unsafe.js";
 
 const PROGRAM = DEVNET.programId;
 const SYSTEM = "11111111111111111111111111111111" as Address;
@@ -30,6 +32,8 @@ class Chain {
   /** Called with each transaction; return an error to make it land and fail. */
   fail: (data: Uint8Array[]) => unknown = () => null;
   historyReadable = true;
+  costReadable = true;
+  meta: object = { innerInstructions: [], loadedAddresses: { writable: [], readonly: [] } };
 
   get(a: Address) {
     const found = this.accounts.get(a);
@@ -55,7 +59,7 @@ class Chain {
       if (program === SYSTEM) this.get(accounts[1]).lamports += view.getBigUint64(4, true);
       if (program !== PROGRAM) continue;
       if (data[0] === 0) {
-        this.accounts.set(accounts[1], { owner: PROGRAM, data: data.slice(2), lamports: this.get(accounts[1]).lamports + RENT, executable: false });
+        this.accounts.set(accounts[1], { owner: PROGRAM, data: data.slice(2), lamports: [this.get(accounts[1]).lamports, RENT].reduce((a, b) => (a > b ? a : b)), executable: false });
         continue;
       }
       const vault = this.get(accounts[0]);
@@ -84,7 +88,8 @@ class Chain {
       },
       getTransaction: (s: Signature) => {
         const t = this.txs.find((t) => t.signature === s);
-        return t && { transaction: [t.wire, "base64"], meta: { computeUnitsConsumed: 1n } };
+        if (!this.costReadable) throw new Error("HTTP 429");
+        return t && { transaction: [t.wire, "base64"], meta: { computeUnitsConsumed: 1n, ...this.meta } };
       },
       getLatestBlockhash: () => ({ value: { blockhash: SYSTEM, lastValidBlockHeight: 1n } }),
       getRecentPrioritizationFees: () => [],
@@ -96,9 +101,14 @@ class Chain {
   }
 }
 
-function decode(wire: string) {
+function decodeMessage(wire: string) {
   const msg = getCompiledTransactionMessageDecoder().decode(getTransactionDecoder().decode(getBase64Encoder().encode(wire)).messageBytes);
   if (!("instructions" in msg)) throw new Error("unexpected message version");
+  return msg;
+}
+
+function decode(wire: string) {
+  const msg = decodeMessage(wire);
   return msg.instructions.map((ix) => ({
     program: msg.staticAccounts[ix.programAddressIndex],
     accounts: (ix.accountIndices ?? []).map((i) => msg.staticAccounts[i]),
@@ -168,6 +178,66 @@ describe("flow", () => {
   });
 });
 
+describe("indices", () => {
+  const landOnlyOpens = (data: Uint8Array[]) => (data.some((d) => d.length === 43) ? null : "rejected");
+
+  test("a pending send keeps its change index, before and after it opens", async () => {
+    const ledger = memoryLedger();
+    const c = await client(ledger);
+    await c.open({ payer, lamports: SOL });
+    await c.open({ payer, lamports: SOL });
+    const reject = { ...payer, signTransaction: async () => Promise.reject(new Error("user rejected")) };
+    await expect(c.send({ index: 0, to: alice, lamports: 5000n, payer: reject })).rejects.toThrow("user rejected");
+
+    expect(await c.pending(0)).toMatchObject({ refund: 2 });
+    await expect(c.open({ index: 2, payer, lamports: 1n })).rejects.toEqual(code("CHANGE_VAULT_RESERVED"));
+    expect(await c.send({ index: 1, to: bob, lamports: 5000n, payer })).toMatchObject({ change: 3 });
+    // Index 2 is an unopened gap; a device without the ledger still sees vault 3.
+    expect((await (await client()).scan()).open.map((v) => v.index)).toEqual([0, 3]);
+
+    chain.fail = landOnlyOpens;
+    await expect(c.retry({ index: 0, payer })).rejects.toEqual(code("TRANSACTION_FAILED"));
+    chain.fail = () => null;
+    chain.get(c.address(2)).lamports += SOL;
+    await expect(c.withdraw({ index: 2, to: bob, payer })).rejects.toEqual(code("CHANGE_VAULT_RESERVED"));
+    await c.retry({ index: 0, payer });
+    await c.withdraw({ index: 2, to: bob, payer });
+    expect(await c.scan()).toMatchObject({ open: [{ index: 3 }], next: 4 });
+  });
+
+  test("SOL sent to the next address before it opens is not stranded", async () => {
+    const c = await client();
+    chain.get(c.address(0)).lamports = SOL;
+    expect(await c.scan()).toEqual({ open: [], next: 0 });
+    await c.open({ payer, lamports: 0n });
+    expect(await c.scan()).toMatchObject({ open: [{ index: 0, lamports: SOL - RENT }], next: 1 });
+  });
+
+  test("repeating an open with its index cannot deposit twice", async () => {
+    const c = await client();
+    await c.open({ index: 0, payer, lamports: SOL });
+    signed.length = 0;
+    await expect(c.open({ index: 0, payer, lamports: SOL })).rejects.toEqual(code("VAULT_ALREADY_OPEN"));
+    await expect(c.open({ index: 5, payer, lamports: SOL })).rejects.toEqual(code("INVALID_INDEX"));
+    await c.withdraw({ index: 0, to: alice, payer });
+    await expect(c.open({ index: 0, payer, lamports: SOL })).rejects.toEqual(code("VAULT_SPENT"));
+    expect(signed).toHaveLength(1);
+  });
+
+  test("a landed transaction succeeds even if its cost cannot be read", async () => {
+    const c = await client();
+    chain.costReadable = false;
+    expect(await c.open({ payer, lamports: SOL })).toMatchObject({ index: 0, computeUnits: null });
+  });
+});
+
+test("a string is never accepted as a seed", async () => {
+  const text = "correct horse battery staple abcd".slice(0, 32) as unknown as Uint8Array;
+  await expect(createVaultClient({ seed: text, ledger: memoryLedger(), rpc: chain.rpc() })).rejects.toThrow(TypeError);
+  expect(() => seedToWords(text)).toThrow(TypeError);
+  expect(() => vaultAddress(text, 0)).toThrow(TypeError);
+});
+
 describe("one signature per key", () => {
   test("the ledger blocks a different request before the payer is asked", async () => {
     const ledger = memoryLedger();
@@ -195,6 +265,27 @@ describe("one signature per key", () => {
     expect(ledger.map.size).toBe(0);
     await restored.withdraw({ index: 0, to: alice, payer });
     expect(chain.get(alice).lamports).toBe(SOL);
+  });
+
+  test("history sees spends in inner instructions and lookup tables", async () => {
+    const c = await client();
+    await c.open({ payer, lamports: SOL });
+    const vault = c.address(0);
+    const close = closeIx(seed, 0, alice);
+    // A transaction whose own instructions show nothing but the vault account.
+    chain.txs.push({ signature: "outer" as Signature, wire: chain.txs[0].wire, err: "failed", keys: [vault] });
+    const known = decodeMessage(chain.txs[0].wire).staticAccounts;
+    const at = (a: Address) => known.indexOf(a);
+    const call = { programIdIndex: at(PROGRAM), accounts: [at(vault), known.length], data: getBase58Decoder().decode(close.data!) };
+    const innerInstructions = [{ index: 0, instructions: [call] }];
+
+    chain.meta = { innerInstructions, loadedAddresses: { writable: [alice], readonly: [] } };
+    await expect(c.withdraw({ index: 0, to: bob, payer })).rejects.toEqual(code("KEY_COMMITTED"));
+    // The account cannot be resolved, or nothing was recorded: refuse.
+    chain.meta = { innerInstructions };
+    await expect(c.withdraw({ index: 0, to: bob, payer })).rejects.toEqual(code("HISTORY_UNREADABLE"));
+    chain.meta = { innerInstructions: null };
+    await expect(c.withdraw({ index: 0, to: bob, payer })).rejects.toEqual(code("HISTORY_UNREADABLE"));
   });
 
   test("unreadable history refuses, and commits nothing", async () => {
@@ -289,7 +380,7 @@ describe("ledgers", () => {
   const vault = SYSTEM;
 
   test("fileLedger: 20 parallel writers, one winner, private file", async () => {
-    const dir = join(await mkdtemp(join(tmpdir(), "pq-ledger-")), "nested");
+    const dir = join(await mkdtemp(join(tmpdir(), "pq-ledger-")), "nested", "deeper");
     const stored = await Promise.all(Array.from({ length: 20 }, (_, i) => fileLedger(dir).putIfAbsent(vault, record(i))));
     expect(new Set(stored.map((r) => JSON.stringify(r))).size).toBe(1);
     expect(await fileLedger(dir).get(vault)).toEqual(stored[0]);
