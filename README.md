@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/logo.webp" width="360" alt="pq-vault: post-quantum SOL vault"></p>
+
 # Quantum Vault
 
 A post-quantum SOL vault on Solana. Funds move only with a hash-based

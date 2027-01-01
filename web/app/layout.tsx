@@ -1,7 +1,9 @@
 import type { Metadata, Viewport } from "next";
+import Image from "next/image";
 import Link from "next/link";
 import { IBM_Plex_Mono, IBM_Plex_Sans } from "next/font/google";
 import "./globals.css";
+import icon from "./icon.png";
 
 const sans = IBM_Plex_Sans({ subsets: ["latin"], weight: ["400", "500", "600"], variable: "--font-sans" });
 const mono = IBM_Plex_Mono({ subsets: ["latin"], weight: ["400", "500"], variable: "--font-mono" });
@@ -39,11 +41,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         <nav className="top">
           <div className="wrap">
             <Link href="/" className="brand">
-              <svg width="24" height="24" viewBox="0 0 32 32" aria-hidden="true">
-                <rect width="32" height="32" rx="6" fill="#171a28"/>
-                <path d="M8 25V16M16 25V9M24 25V19" stroke="#8c70ff" strokeWidth="4"/>
-                <path d="M8 16V7M16 9V7M24 19V7" stroke="#34dba5" strokeWidth="4"/>
-              </svg>
+              <Image src={icon} alt="" width={32} height={32} unoptimized />
               Quantum Vault
             </Link>
             <div className="links">
