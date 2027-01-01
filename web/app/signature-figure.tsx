@@ -1,10 +1,10 @@
 const CHAINS = 36;
-export const LINKS = 16;
+const LINKS = 16;
 const CELL = 12;
 const STEP = 15;
 
 /** One digit (0..15) per chain, summing to 297 like every real signature. */
-export const digits = (() => {
+const digits = (() => {
   const d: number[] = [];
   let x = 7;
   for (let i = 0; i < CHAINS; i++) {
@@ -25,7 +25,7 @@ export const digits = (() => {
 })();
 
 /** What link `k` of a chain is, when the signature reveals link `digit`. */
-export const role = (k: number, digit: number) =>
+const role = (k: number, digit: number) =>
   k === digit ? "revealed" : k < digit ? "secret" : k === LINKS - 1 ? "public" : "hashed";
 
 const legend = [

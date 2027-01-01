@@ -330,6 +330,17 @@ nav.top .links a:hover {
   gap: 12px;
   margin-top: 28px;
 }
+.emblem {
+  display: block;
+  width: min(100%, 300px);
+  height: auto;
+  margin-inline: auto;
+}
+.how-head {
+  display: grid;
+  align-items: start;
+  margin-bottom: 40px;
+}
 .sig {
   margin: 0;
   min-width: 0;
@@ -371,11 +382,17 @@ nav.top .links a:hover {
   gap: 8px;
 }
 @media (min-width: 1024px) {
-  .hero-inner {
+  .hero-inner,
+  .how-head {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    align-items: center;
     gap: 72px;
-    padding: 88px 0;
+  }
+  .hero-inner {
+    align-items: center;
+    padding: 64px 0;
+  }
+  .emblem {
+    width: min(100%, 460px);
   }
 }
 

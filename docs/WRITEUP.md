@@ -388,7 +388,8 @@ Balances matched after each step: the recipient received exactly 0.1 SOL, and va
 - Hosted on Vercel as project `pq-vault` (root `web/`, linked to GitHub so every push to `main` deploys), at `vault.daniel.london` (DNS already on Vercel).
 - **UI (redesigned 1 January 2027).** The first version had glowing animated chains, pill buttons and a slogan. The current one is plainer:
   - **Type and palette:** IBM Plex Sans for text and IBM Plex Mono for addresses, amounts and code, self-hosted by `next/font`. Flat indigo-black panels with thin rules. Violet marks actions, mint marks data and success.
-  - **Hero art:** a static server-rendered SVG of one signature's shape: 36 hash chains of 16 links, with digits that sum to the target 297. Colours separate the links that stay secret, the links in the signature, and the links the verifier hashes. The share card draws the same figure.
+  - **Brand art:** the vault emblem is in the hero, navigation bar, browser icons and share card.
+  - **Signature figure:** a static server-rendered SVG, under "How it works", of one signature's shape: 36 hash chains of 16 links, with digits that sum to the target 297. Colours separate the links that stay secret, the links in the signature, and the links the verifier hashes.
   - **Pages:** `/sdk` and `/writeup` are rendered from `sdk/README.md` and this file at build time, so the site and the repository cannot disagree.
   - **Responsive:** mobile-first with breakpoints at 640 px and 1,024 px. Inputs are 16 px so iOS doesn't zoom, and no page scrolls sideways at 375 px.
   - **Measured locally:** Lighthouse mobile scores 100 for performance, accessibility, best practices and SEO. LCP is 1.5 s with simulated mobile throttling, and CLS is 0.

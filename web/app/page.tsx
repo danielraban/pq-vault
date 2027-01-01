@@ -1,3 +1,5 @@
+import Image from "next/image";
+import emblem from "./emblem.webp";
 import { SignatureFigure } from "./signature-figure";
 import { VaultApp } from "./vault";
 
@@ -61,7 +63,7 @@ export default function Home() {
               </a>
             </div>
           </div>
-          <SignatureFigure />
+          <Image className="emblem" src={emblem} alt="An open vault with the Solana logo inside" preload unoptimized />
         </div>
       </header>
 
@@ -94,12 +96,15 @@ export default function Home() {
 
       <section id="how" className="sec">
         <div className="wrap">
-          <div className="sec-head">
-            <h2>How it works</h2>
-            <p className="lead">
-              Forging a signature means inverting Keccak-256, where the best known quantum attack gives only a square-root speedup. The{" "}
-              <a href="/writeup">writeup</a> covers the scheme, the measurements and the security limits.
-            </p>
+          <div className="how-head">
+            <div className="sec-head">
+              <h2>How it works</h2>
+              <p className="lead">
+                Forging a signature means inverting Keccak-256, where the best known quantum attack gives only a square-root speedup. The{" "}
+                <a href="/writeup">writeup</a> covers the scheme, the measurements and the security limits.
+              </p>
+            </div>
+            <SignatureFigure />
           </div>
           <ol className="steps">
             {steps.map((s) => (
@@ -122,7 +127,9 @@ export default function Home() {
             <div>
               <dl className="facts">
                 <dt>Checks before it signs</dt>
-                <dd>Each request is checked against the ledger and the vault&apos;s on-chain history. A second, different request is refused.</dd>
+                <dd>
+                  Each request is checked against the ledger and the vault&apos;s on-chain history. A second, different request is refused.
+                </dd>
                 <dt>Safe to retry</dt>
                 <dd>A spend that fails or times out can be sent again with the same signature.</dd>
                 <dt>Browser and Node</dt>

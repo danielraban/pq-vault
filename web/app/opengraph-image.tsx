@@ -1,5 +1,6 @@
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { ImageResponse } from "next/og";
-import { digits, LINKS, role } from "./signature-figure";
 
 // Share card, rendered once at build time (static export).
 export const dynamic = "force-static";
@@ -7,9 +8,8 @@ export const alt = "Quantum Vault: post-quantum vaults for SOL";
 export const size = { width: 1200, height: 630 };
 export const contentType = "image/png";
 
-const fill = { secret: "#1f2335", revealed: "#8c70ff", hashed: "#1b4a47", public: "#34dba5" };
-
-export default function OpenGraphImage() {
+export default async function OpenGraphImage() {
+  const emblem = await readFile(join(process.cwd(), "app/emblem-card.png"), "base64");
   return new ImageResponse(
     (
       <div
@@ -33,15 +33,7 @@ export default function OpenGraphImage() {
           </div>
           <div style={{ fontSize: 25, color: "#34dba5", marginTop: 40 }}>vault.daniel.london</div>
         </div>
-        <div style={{ display: "flex", gap: 5 }}>
-          {digits.slice(0, 18).map((digit, i) => (
-            <div key={i} style={{ display: "flex", flexDirection: "column-reverse", gap: 5 }}>
-              {Array.from({ length: LINKS }, (_, k) => (
-                <div key={k} style={{ width: 19, height: 19, borderRadius: 2, background: fill[role(k, digit)] }} />
-              ))}
-            </div>
-          ))}
-        </div>
+        <img src={`data:image/png;base64,${emblem}`} width={430} height={420} alt="" />
       </div>
     ),
     { ...size },
