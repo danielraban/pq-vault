@@ -190,10 +190,12 @@ export async function createVaultClient(options: VaultClientOptions): Promise<Va
     // change vault meanwhile, it may also spend it, and then this request could
     // never succeed. Opening and spending take two confirmed transactions, so a
     // check right before the commit is enough.
-    if (!prior && record.op === "split") {
-      const [now] = await accounts([at(record.refund)]);
-      if (now?.open || now?.spent) {
-        throw new VaultError("CHANGE_VAULT_TAKEN", `another process just opened vault ${record.refund}; nothing was signed, so send again`);
+    let change = refundAcct;
+    if (!prior && refund) {
+      [change] = await accounts([refund]);
+      // If it opened the vault for this same spend, the ledger decides below.
+      if ((change?.open || change?.spent) && !(await ledger.get(vault))) {
+        throw new VaultError("CHANGE_VAULT_TAKEN", `another process just opened the chosen change vault; nothing was signed, so send again`);
       }
     }
     // The stored record decides, not ours: another process may have won.
@@ -201,7 +203,7 @@ export async function createVaultClient(options: VaultClientOptions): Promise<Va
 
     if (record.op === "close") return sendTransaction(rpc, payer, chain, SPEND_CU, [closeIx(seed, index, to, programId)]);
     // Open the change vault in its own transaction so the spend fits in 1232 bytes.
-    if (!refundAcct?.open) await sendTransaction(rpc, payer, chain, OPEN_CU, [openIx(seed, record.refund, payer.address, programId)]);
+    if (!change?.open) await sendTransaction(rpc, payer, chain, OPEN_CU, [openIx(seed, record.refund, payer.address, programId)]);
     return sendTransaction(rpc, payer, chain, SPEND_CU, [splitIx(seed, index, amount, to, record.refund, programId)]);
   }
 

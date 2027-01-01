@@ -2516,6 +2516,7 @@ dependencies = [
  "solana-system-interface",
  "solana-transaction",
  "solana-transaction-status-client-types",
+ "wincode",
 ]
 
 [[package]]

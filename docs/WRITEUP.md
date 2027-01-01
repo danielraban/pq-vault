@@ -490,6 +490,15 @@ A review of the merged SDK and CLI found four problems. Each is fixed and has a 
 - **`scan()` could offer an index that a later vault's pending send had claimed.** It now picks the next index after it has seen every open vault.
 - **A CLI ledger line cut short by a crash could still parse,** with the wrong change vault. A ledger that does not end in a newline is now an error.
 
+### Third client review (1 January 2027)
+
+A review of those fixes found four more problems, all fixed with regression tests unless noted:
+
+- **The same lock worked with v1 transactions.** Devnet accepts the v1 transaction format, and both clients asked the RPC for version 0 at most, so one failed v1 transaction that listed a vault made its history unreadable. Reproduced with `mqrW3Rj556Wtv3rAiXgPiw9aAtuqpRRu388aM49ZKavnDWDEHKy1Bd3L8tJvxAB3WSuuT1cxp1dcTKh6bN5Xpdq`. Both clients now read v1. A future format needs a client update **before** the cluster accepts it; until then the same attack would work again.
+- **The CLI did not check the chain on a retry.** A ledger entry shows what a key may sign, not what it signed. If another client of the same seed had signed something else since, a CLI retry would have added a second signature. The retry now reads history first. This order has no automated test.
+- **A ledger replaced while a command ran** would have received its entry in the deleted old file. The CLI now checks that the file is still the same one before it signs.
+- **Two processes sending the same request** could get `CHANGE_VAULT_TAKEN`, which says that nothing was signed, although one of them had signed. The SDK now reads the ledger again first: the same request resumes, and a different one gets `KEY_COMMITTED`.
+
 ## 10. Mainnet checklist
 
 Do not skip or reorder these:
@@ -500,6 +509,7 @@ Do not skip or reorder these:
 4. `solana program set-upgrade-authority <ID> --final`, then check that `solana program show <ID>` shows no authority.
 5. Set `NEXT_PUBLIC_CLUSTER=mainnet`, `NEXT_PUBLIC_PROGRAM`, a paid `NEXT_PUBLIC_RPC`, and add that RPC host to the CSP `connect-src` in `web/vercel.json`. Set `PQ_VAULT_PROGRAM` and `PQ_VAULT_RPC` for the CLI, and update `PROGRAM_ID` in `core/src/lib.rs`.
 6. Test with a small amount first.
+7. Before and after launch, check that the clients read every transaction format the cluster accepts (section 9). Anyone can block spends from a vault with a format the clients cannot read.
 
 What comes before and after this checklist (wallet end-to-end tests, the audit, XMSS keys, token vaults, an SDK) is on the public roadmap at https://vault.daniel.london/roadmap.
 
