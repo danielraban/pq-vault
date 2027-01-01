@@ -138,7 +138,7 @@ Solana transactions are capped at 1,232 bytes. A `split` with both compute-budge
 ### Binary and client sizes
 
 - Program: 14,880 bytes on-chain (10,448 before tombstones; the Rent sysvar code is most of the difference).
-- WASM signer: 82,846 bytes raw, 32,176 bytes gzipped, content-hashed so the CDN caches it forever.
+- WASM signer: 165,230 bytes raw, 59,914 bytes gzipped (about 26 KB of that is the BIP39 word list and decoder), content-hashed so the CDN caches it forever.
 - Web app: fully static export (no server). The largest JS chunk is 72 KB gzipped (the framework).
 
 ### Not measured
@@ -180,16 +180,20 @@ A signature becomes public as soon as a transaction carrying it lands, even if t
 
 1. **Check before committing.** Clients refuse a request the program would reject before recording or signing anything: an amount that is zero, unparseable or over the balance; a recipient that is the vault or its refund vault; or a new recipient that would end up below the rent-exempt minimum. A program recipient gets a warning, because SOL sent to a program is lost (this Agave version accepts the credit).
 2. **Ledger.** Before signing, the client records the one request the key may sign. The CLI uses `~/.pq-vault/ledger-<program>`, fsynced, with the refund index. The web uses `localStorage`, keyed by vault address and namespaced per program. A different request is refused, and the same request is allowed as a safe retry. Removing the seed from the browser leaves the ledger in place.
-3. **Chain history.** Before signing for an open vault, clients list its **entire** transaction history at `confirmed` commitment, 1,000 entries per call, so a failure from a second ago is included. They fetch only the **failed** transactions. A successful spend would already have turned the vault into a tombstone, so for an open vault a revealed signature can only sit in a failed transaction. The shared `signed_digest` function rebuilds each earlier spend's digest and counts it **only if its WOTS signature verifies** against the vault's key. If any verified earlier digest differs from the new request, the client refuses. RPC calls retry with backoff on rate limits; history that still cannot be read means refuse, never "nothing signed". This covers a ledger lost to a new device or cleared storage. Forged entries cannot lock a vault because they do not verify, and dust transfers cannot because they are never fetched.
+3. **Chain history.** Before signing for an open vault, clients list its **entire** transaction history at `confirmed` commitment, 1,000 entries per call, so a failure from a second ago is included. They fetch only the **failed** transactions. A successful spend would already have turned the vault into a tombstone, so for an open vault a revealed signature can only sit in a failed transaction. The shared `signed_digest` function rebuilds each earlier spend's digest and counts it **only if its WOTS signature verifies** against the vault's key. If any verified earlier digest differs from the new request, the client refuses. RPC calls retry with backoff on rate limits (in the web app this covers every call, in the RPC transport); history that still cannot be read means refuse, never "nothing signed". This covers a ledger lost to a new device or cleared storage. Forged entries cannot lock a vault because they do not verify, and dust transfers cannot because they are never fetched.
 
 New vaults and change go only to **fresh** indices: no account at the address and no ledger entry. Topping up an open vault is allowed only while its key has never signed.
 
 Tested on devnet: a spend with too little compute (20,000 CU) landed as a failed transaction with its signature public, and the local ledger had no entry for it. Afterwards the CLI refused a close to a different address ("key 3 signed a different request on-chain; refusing") and refused a top-up ("key 3 is used and must never hold funds again"). It allowed only the identical retry, which then succeeded.
 
+### Backup words
+
+The seed backup is 24 BIP39 English words. They encode the 32-byte seed itself (BIP39 *entropy*) plus an 8-bit checksum, so words and hex are two spellings of the same seed, and backups made as hex still restore. They are not a wallet phrase: Phantom or Solflare would run the words through PBKDF2 and derive unrelated Ed25519 keys. Encoding and decoding live in `core`, so the CLI and the web app share them. `pq-vault restore` reads from stdin, which keeps the words out of shell history, and refuses to overwrite an existing seed.
+
 ### Storage
 
 - **CLI:** the seed is 64 hex characters in `~/.pq-vault/seed`, created with mode 0600 and never overwritten.
-- **Web:** the seed is encrypted with a passphrase (PBKDF2-SHA256, 600,000 iterations, then AES-256-GCM) in `localStorage`. The page shows the hex backup once, when the seed is created. Locking the app drops the seed from memory.
+- **Web:** the seed is encrypted with a passphrase (PBKDF2-SHA256, 600,000 iterations, then AES-256-GCM) in `localStorage`. The page shows the 24-word backup once, when the seed is created. Locking the app drops the seed from memory.
 - **Fee payer:** a normal wallet (Phantom, Solflare, Backpack, through Wallet Standard) signs only as fee payer. It never controls vault funds. A quantum attacker who takes it can steal fee SOL and nothing more.
 
 ## 7. Security model and limits
@@ -230,8 +234,10 @@ What it does **not** protect against, stated plainly:
 Also run:
 
 - `cargo test -p pq-vault-attack` forges against a key reused several times and asserts the **genuine** `solana-winternitz` verifier accepts it, that one signature resists forgery within a large budget, and that the brute force finds a small preimage. If this crate's reimplementation of the chain walk diverged, the forgery would be rejected and the test would fail.
-- `cargo test -p pq-vault-core` covers deterministic keys, keys that differ per program, deterministic signatures, verification, rejection of a wrong digest, `signed_digest` counting real spends and ignoring forged signatures, changed recipients and other vaults, and a fixed vector.
+- `cargo test -p pq-vault-core` covers deterministic keys, keys that differ per program, deterministic signatures, verification, rejection of a wrong digest, `signed_digest` counting real spends and ignoring forged signatures, changed recipients and other vaults, the 24-word backup (official BIP39 vector, round trip, bad checksum, unknown word, wrong length), and a fixed vector.
 - `npm test` in `web/` loads the WASM build in Node and checks it produces the **same bytes** as native Rust for the shared vector `web/lib/vector.txt` (vault address, bump and the full 858-byte split instruction).
+
+- `npm run e2e` in `web/` drives the built app in Chromium against devnet: create a seed, open vault 0 with 0.02 SOL, send 0.005, withdraw the rest, then restore from the 24 words in a clean browser and find the same state. A test wallet registers through Wallet Standard and signs in Node, so the app has no test hooks. CI runs it on every push to `main` with a separate low-value devnet key, never the upgrade authority.
 
 ## 8a. Attacks you can run
 
@@ -416,6 +422,18 @@ Devnet after the upgrade (program upgraded in place, transaction `5NWuy8v5X318C4
 
 One test surprised us: a close to the Memo program *succeeded*, because this Agave version lets programs receive lamports. Clients now warn that SOL sent to a program is lost.
 
+### Mnemonic backup, browser test and verifiable build (1 January 2027)
+
+The first browser run found a real bug: the close failed with HTTP 429 from the public devnet RPC, because only the history check retried. Retries moved into the RPC transport, which covers every call. Resending a transaction is safe because it is the same signed bytes. Three runs in a row then passed, with closes taking up to 9 s when the RPC was limiting.
+
+| Step | Transaction | CU (whole tx) |
+|---|---|---:|
+| open vault 0 with 0.02 SOL | `5LwHXcnGLRDKBDqMoacqpj7gjGtRFhe4vKS4MhU9G7ekhKRdVBrRSwLqZr5M2ptkEUhTkVq4K7YbfrWhSJwYHGqU` | 1,845 |
+| send 0.005 SOL, change to vault 1 | `5eBMZAiDMw2zwA4YB4xsX6eKVZqbLJMRHKTxREtLp1JckMDLgK5usyJNgSqc3keLaSbTjXwQztuJ8gJMtoHpH7yD` | 36,033 |
+| close vault 1 | `4Psf6gm7nbtXg9eskW57WpMqyPyiD3KtzwAXcs2ythAvCvReUqjaeT9KwbTPHwtXRHTS1kAYQ5RKgSmzgTViC8rr` | 35,438 |
+
+CI also builds the program with `solana-verify` 0.6.2 in the `solanafoundation/solana-verifiable-build:4.4.2` image and fails if the result differs from the program on devnet. The first run matched: both hash to `d37212c2f697f221a9201d674ec507b6bca3cbf11d83287764dd9440114ee1d6`, so the macOS-built program already on devnet did not need a redeploy.
+
 ## 10. Mainnet checklist
 
 Do not skip or reorder these:
@@ -445,6 +463,14 @@ export PQ_VAULT_PAYER=~/.config/solana/id.json     # any funded devnet keypair
 ./target/release/pq-vault close 1 <ADDRESS>
 
 cd web && npm ci && npm run dev                     # http://localhost:3000
+```
+
+To check that the devnet program was built from this source (needs Docker and `solana-verify`):
+
+```sh
+solana-verify build --library-name pq_vault --base-image solanafoundation/solana-verifiable-build:4.4.2
+solana-verify get-executable-hash target/deploy/pq_vault.so
+solana-verify get-program-hash -u https://api.devnet.solana.com 4ukQLsjHRwpygSiYqSoHobE9rTC9kokimZV1Wt2ANk5s
 ```
 
 ## References

@@ -31,6 +31,10 @@ cargo test
 cd web && npm ci && npm test && npm run build
 ```
 
+`npm run e2e` in `web/` (after `npm run build`) drives the real app in Chromium on
+devnet: open, send, withdraw, restore. It needs `npx playwright install chromium`
+and a funded devnet keypair in `E2E_PAYER` or `.keys/ci-payer.json`.
+
 Rebuild the browser signer after changing `core/` or `interface/`: `cd web && npm run wasm`
 (needs `wasm32-unknown-unknown` and `wasm-bindgen-cli` 0.2.131).
 
@@ -40,6 +44,7 @@ Rebuild the browser signer after changing `core/` or `interface/`: `cd web && np
 cargo build --release -p pq-vault-cli
 export PQ_VAULT_PAYER=path/to/devnet-keypair.json
 ./target/release/pq-vault keygen
+./target/release/pq-vault backup            # print the seed as 24 words; restore reads them from stdin
 ./target/release/pq-vault open 0 0.1
 ./target/release/pq-vault split 0 0.02 <ADDRESS>
 ./target/release/pq-vault status

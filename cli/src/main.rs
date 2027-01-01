@@ -1,6 +1,8 @@
 //! pq-vault CLI.
 //!
 //!   pq-vault keygen                         new seed in $PQ_VAULT_HOME/seed
+//!   pq-vault backup                         print the seed as 24 words
+//!   pq-vault restore                        write the seed from words or hex on stdin
 //!   pq-vault status                         list open vaults and the next fresh index
 //!   pq-vault open <index> <sol>             open fresh vault <index>, or top up an unused open one
 //!   pq-vault split <index> <sol> <to>       send <sol> to <to>, rest to a fresh vault
@@ -39,6 +41,8 @@ const MAX_INDEX: u32 = 10_000;
 const BATCH: u32 = 100;
 const USAGE: &str = "usage:
   pq-vault keygen
+  pq-vault backup                 print the seed as 24 words
+  pq-vault restore                read 24 words or hex from stdin
   pq-vault status
   pq-vault open <index> <sol>
   pq-vault split <index> <sol> <to>
@@ -61,6 +65,8 @@ fn main() {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match a.as_slice() {
         ["keygen"] => keygen(),
+        ["backup"] => backup(),
+        ["restore"] => restore(),
         ["status"] => ctx().and_then(|c| status(&c)),
         ["open", i, sol] => ctx().and_then(|c| open(&c, i.parse()?, sol_to_lamports(sol)?)),
         ["split", i, sol, to] => {
@@ -119,11 +125,31 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn keygen() -> Res<()> {
+    let mut seed = [0u8; 32];
+    fs::File::open("/dev/urandom")?.read_exact(&mut seed)?;
+    write_seed(&seed)
+}
+
+/// Print the seed as 24 words. Only the words go to stdout.
+fn backup() -> Res<()> {
+    let seed = read_seed(&home())?;
+    eprintln!("These words control every vault. Write them down offline. They are not a Phantom or Solflare phrase.");
+    println!("{}", core::seed_to_words(&seed));
+    Ok(())
+}
+
+/// Read a backup from stdin, not arguments, so it stays out of shell history.
+fn restore() -> Res<()> {
+    eprintln!("Enter the 24 words or 64 hex characters on one line:");
+    let mut text = String::new();
+    std::io::stdin().read_line(&mut text)?;
+    write_seed(&core::parse_backup(&text)?)
+}
+
+fn write_seed(seed: &[u8; 32]) -> Res<()> {
     let dir = home();
     fs::create_dir_all(&dir)?;
     let path = dir.join("seed");
-    let mut seed = [0u8; 32];
-    fs::File::open("/dev/urandom")?.read_exact(&mut seed)?;
     // create_new refuses to overwrite an existing seed.
     let mut f = fs::OpenOptions::new()
         .write(true)
@@ -131,23 +157,16 @@ fn keygen() -> Res<()> {
         .mode(0o600)
         .open(&path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    writeln!(f, "{}", hex(&seed))?;
-    println!("seed written to {} (back it up offline)", path.display());
+    writeln!(f, "{}", hex(seed))?;
+    f.sync_all()?;
+    println!("seed written to {} (run `pq-vault backup` and keep the words offline)", path.display());
     Ok(())
 }
 
 fn read_seed(home: &std::path::Path) -> Res<[u8; 32]> {
     let path = home.join("seed");
     let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e} (run keygen)", path.display()))?;
-    let text = text.trim();
-    if text.len() != 64 {
-        return Err("seed file must hold 64 hex characters".into());
-    }
-    let mut seed = [0u8; 32];
-    for (i, b) in seed.iter_mut().enumerate() {
-        *b = u8::from_str_radix(&text[2 * i..2 * i + 2], 16)?;
-    }
-    Ok(seed)
+    core::parse_backup(&text).map_err(|e| format!("{}: {e}", path.display()).into())
 }
 
 pub(crate) fn vault(c: &Ctx, index: u32) -> (Address, u8, core::Key) {

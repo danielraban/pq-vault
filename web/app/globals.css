@@ -584,6 +584,7 @@ label {
   height: 20px;
   accent-color: var(--accent);
 }
+textarea,
 input:not([type="checkbox"]) {
   width: 100%;
   min-height: 48px;
@@ -595,6 +596,10 @@ input:not([type="checkbox"]) {
   font: inherit;
   font-size: 16px; /* 16px stops iOS zooming in on focus */
 }
+textarea {
+  resize: vertical;
+}
+textarea:focus,
 input:focus {
   border-color: var(--accent);
   outline: none;
@@ -670,7 +675,6 @@ input:focus {
   border: 1px solid var(--line-strong);
   border-radius: 12px;
   font-size: 15px;
-  letter-spacing: 0.04em;
 }
 .seed-grid i {
   font-style: normal;
@@ -679,7 +683,7 @@ input:focus {
 }
 @media (min-width: 640px) {
   .seed-grid {
-    grid-template-columns: repeat(4, 1fr);
+    grid-template-columns: repeat(3, 1fr);
   }
 }
 
