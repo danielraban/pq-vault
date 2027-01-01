@@ -138,7 +138,7 @@ Solana transactions are capped at 1,232 bytes. A `split` with both compute-budge
 ### Binary and client sizes
 
 - Program: 14,880 bytes on-chain (10,448 before tombstones; the Rent sysvar code is most of the difference).
-- WASM signer: 165,230 bytes raw, 59,914 bytes gzipped (about 26 KB of that is the BIP39 word list and decoder), content-hashed so the CDN caches it forever.
+- WASM signer: 165 KB raw, 60 KB gzipped (about 26 KB of that is the BIP39 word list and decoder). The SDK embeds it as base64 in its own lazily loaded chunk, which is 88 KB gzipped. The extra 28 KB buys one loading path that works in Node, Next.js and Vite with no setup. The chunk is content-hashed, so the CDN caches it forever.
 - Web app: fully static export (no server). The largest JS chunk is 72 KB gzipped (the framework).
 
 ### Not measured
@@ -190,6 +190,23 @@ Tested on devnet: a spend with too little compute (20,000 CU) landed as a failed
 
 The seed backup is 24 BIP39 English words. They encode the 32-byte seed itself (BIP39 *entropy*) plus an 8-bit checksum, so words and hex are two spellings of the same seed, and backups made as hex still restore. They are not a wallet phrase: Phantom or Solflare would run the words through PBKDF2 and derive unrelated Ed25519 keys. Encoding and decoding live in `core`, so the CLI and the web app share them. `pq-vault restore` reads from stdin, which keeps the words out of shell history, and refuses to overwrite an existing seed.
 
+### TypeScript SDK
+
+`sdk/` holds the client that used to live inside the website, and the website now uses it, so there is one copy of the checks above. Three choices matter:
+
+- **The ledger is a required argument.** The SDK ships one for browsers (`localStorage`, guarded by Web Locks across tabs) and one for Node (one file per vault, written and synced under a temporary name, then hard-linked into place, so exactly one writer wins). There is no in-memory version. A ledger has one write operation, "store if absent and return what is stored", and the client signs only if the returned record is its own request.
+- **Requests are compared by digest,** the same 32 bytes the program checks, and not by their text.
+- **Raw signing is a separate import,** `@pq-vault/sdk/unsafe`. It has no ledger and no history check.
+
+A code review before the first push found eight problems in the SDK and its use by the site; all are fixed, and six have regression tests (not the directory sync or the cross-tab lock). The ones worth knowing:
+
+- A pending send now reserves its change index. Before, a later open or send could take that index, and spending it locked the first vault for good.
+- The history check also reads inner instructions and lookup-table accounts, and refuses if the RPC does not report them.
+- `open` accepts the index to open, so repeating a call that timed out cannot deposit twice.
+- The site converts old ledger entries under the same lock the ledger uses, so one tab cannot erase a record another tab just wrote.
+
+The ledger stores amounts in lamports. Entries that the website wrote earlier used SOL text; the site converts them when a seed is unlocked and drops none.
+
 ### Storage
 
 - **CLI:** the seed is 64 hex characters in `~/.pq-vault/seed`, created with mode 0600 and never overwritten.
@@ -235,8 +252,9 @@ Also run:
 
 - `cargo test -p pq-vault-attack` forges against a key reused several times and asserts the **genuine** `solana-winternitz` verifier accepts it, that one signature resists forgery within a large budget, and that the brute force finds a small preimage. If this crate's reimplementation of the chain walk diverged, the forgery would be rejected and the test would fail.
 - `cargo test -p pq-vault-core` covers deterministic keys, keys that differ per program, deterministic signatures, verification, rejection of a wrong digest, `signed_digest` counting real spends and ignoring forged signatures, changed recipients and other vaults, the 24-word backup (official BIP39 vector, round trip, bad checksum, unknown word, wrong length), and a fixed vector.
-- `npm test` in `web/` loads the WASM build in Node and checks it produces the **same bytes** as native Rust for the shared vector `web/lib/vector.txt` (vault address, bump and the full 858-byte split instruction).
+- `npm test` in `sdk/` loads the WASM build in Node and checks it produces the **same bytes** as native Rust for the shared vector `core/vector.txt` (vault address, bump and the full 858-byte split instruction).
 
+- `npm test` in `sdk/` also runs the TypeScript client against a small in-memory chain. It checks that a different request is refused before the payer is asked to sign, whether the first one is in the ledger or only in chain history; that the ledger is written before signing, and a failed write signs nothing; that a retry sends identical bytes; that unreadable history refuses; and that 20 parallel writers of the file ledger leave one winner. `npm run test:package` installs the packed tarball in an empty project, type-checks against it and loads the signer.
 - `npm run e2e` in `web/` drives the built app in Chromium against devnet: create a seed, open vault 0 with 0.02 SOL, send 0.005, withdraw the rest, then restore from the 24 words in a clean browser and find the same state. A test wallet registers through Wallet Standard and signs in Node, so the app has no test hooks. CI runs it on every push to `main` with a separate low-value devnet key, never the upgrade authority.
 
 ## 8a. Attacks you can run
@@ -434,6 +452,20 @@ The first browser run found a real bug: the close failed with HTTP 429 from the 
 
 CI also builds the program with `solana-verify` 0.6.2 in the `solanafoundation/solana-verifiable-build:4.4.2` image and fails if the result differs from the program on devnet. The first run matched: both hash to `d37212c2f697f221a9201d674ec507b6bca3cbf11d83287764dd9440114ee1d6`, so the macOS-built program already on devnet did not need a redeploy.
 
+After the merge, the same browser test passed in CI on `main` and against the live site, https://vault.daniel.london (1,845, 36,037 and 35,442 CU; the close took 8.2 s).
+
+### TypeScript SDK (1 January 2027)
+
+`sdk/examples/node.ts` ran the full flow from Node:
+
+| Step | Transaction | CU (whole tx) |
+|---|---|---:|
+| open vault 0 with 0.02 SOL | `4w61yGzxBAWRJ9uT8AMAg623Ka9oUuUGQ4wfY4wmUDXJpNNi71yPrGB1d1BcJpdiJ1NbNvhsqX9awT8LXT5icTUt` | 1,845 |
+| send 0.005 SOL, change to vault 1 | `3RZHNgse5BPMY6opgu1D5G5ktDuqUXpjBZo6y7N9KQJAvSbkdrZoko9MCDyixFk8SvMN29yrLxZUzcA6xqd8kJ7Y` | 36,035 |
+| withdraw vault 1 | `dg8oLaN2HtuXDjzDKaHBK2mkKXkDztQzvKL28FDccbdZUM3Bb3Q5A7cUaRN95ieBxUbnYmnUMZsV1qpT2UGXriZ` | 35,444 |
+
+The browser test then passed three times in a row with the website running on the SDK. The packed tarball (106 KB) also loaded and scanned devnet from a small Vite page, in both the dev server and a production build. The program and the shared key vector did not change.
+
 ## 10. Mainnet checklist
 
 Do not skip or reorder these:
@@ -462,7 +494,7 @@ export PQ_VAULT_PAYER=~/.config/solana/id.json     # any funded devnet keypair
 ./target/release/pq-vault split 0 0.02 <ADDRESS>
 ./target/release/pq-vault close 1 <ADDRESS>
 
-cd web && npm ci && npm run dev                     # http://localhost:3000
+npm ci && npm run dev -w web                        # http://localhost:3000
 ```
 
 To check that the devnet program was built from this source (needs Docker and `solana-verify`):

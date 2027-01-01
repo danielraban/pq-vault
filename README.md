@@ -21,6 +21,7 @@ security limits and the mainnet checklist.
 | `interface/` | Instruction tags, PDA seeds, signed digests, shared by program and clients |
 | `core/` | Key derivation, signing, instruction data; native and WASM |
 | `cli/` | `pq-vault` command line client |
+| `sdk/` | TypeScript SDK for browsers and Node, [`@pq-vault/sdk`](sdk/README.md) (not on npm yet) |
 | `web/` | Next.js static app for vault.daniel.london |
 
 ## Build and test
@@ -28,14 +29,16 @@ security limits and the mainnet checklist.
 ```sh
 cargo build-sbf --manifest-path program/Cargo.toml
 cargo test
-cd web && npm ci && npm test && npm run build
+npm ci                       # sdk/ and web/ are npm workspaces
+npm test --workspaces
+npm run build -w web
 ```
 
 `npm run e2e` in `web/` (after `npm run build`) drives the real app in Chromium on
 devnet: open, send, withdraw, restore. It needs `npx playwright install chromium`
 and a funded devnet keypair in `E2E_PAYER` or `.keys/ci-payer.json`.
 
-Rebuild the browser signer after changing `core/` or `interface/`: `cd web && npm run wasm`
+Rebuild the signer after changing `core/` or `interface/`: `npm run wasm -w sdk`
 (needs `wasm32-unknown-unknown` and `wasm-bindgen-cli` 0.2.131).
 
 ## CLI

@@ -303,7 +303,7 @@ mod tests {
     }
 }
 
-/// Fixed vector shared with web/lib/chain.test.ts: WASM and native must agree.
+/// Fixed vector shared with sdk/test/signer.test.ts: WASM and native must agree.
 #[cfg(test)]
 mod vector {
     #[test]
@@ -319,7 +319,7 @@ mod vector {
             hex(&data)
         );
         println!("VECTOR {line}");
-        assert_eq!(line, include_str!("../../web/lib/vector.txt").trim());
+        assert_eq!(line, include_str!("../vector.txt").trim());
     }
 
     fn hex(b: &[u8]) -> String {

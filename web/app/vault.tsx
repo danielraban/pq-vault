@@ -7,44 +7,61 @@ import { getWallets } from "@wallet-standard/app";
 import type { Wallet, WalletAccount } from "@wallet-standard/base";
 import { StandardConnect, type StandardConnectFeature } from "@wallet-standard/features";
 import { SolanaSignTransaction } from "@solana/wallet-standard-features";
-import * as chain from "@/lib/chain";
+import {
+  createVaultClient,
+  loadSigner,
+  localStorageLedger,
+  newSeed,
+  parseBackup,
+  seedToWords,
+  walletPayer,
+  type Sent,
+  type SpendRecord,
+  type Vault,
+  type VaultClient,
+} from "@pq-vault/sdk";
+import { CLUSTER, explorer, LEDGER_KEY, NETWORK } from "@/lib/config";
+import { migrateLedger } from "@/lib/migrate-ledger";
+import { fmt, toLamports } from "@/lib/sol";
 import * as store from "@/lib/seed";
 import { Copy } from "@/components/copy";
 
 type Phase = "loading" | "setup" | "locked" | "ready";
-type Log = { label: string; sent?: chain.Sent; error?: string; at: Date };
-/** What a key committed to sign, stored in the ledger before signing. */
-type Spend = { op: "split"; amount: string; to: string; refund: number } | { op: "close"; to: string };
-
-const LAMPORTS = 1_000_000_000n;
-function toLamports(sol: string): bigint {
-  const m = sol.trim().match(/^(\d+)(?:\.(\d{0,9}))?$/);
-  if (!m) throw new Error("enter an amount like 0.25");
-  return BigInt(m[1]) * LAMPORTS + BigInt((m[2] ?? "").padEnd(9, "0"));
-}
-const fmt = (l: bigint) => `${l / LAMPORTS}.${(l % LAMPORTS).toString().padStart(9, "0")}`.replace(/\.?0+$/, "");
+type Log = { label: string; sent?: Sent; error?: string; at: Date };
 const short = (a: string) => `${a.slice(0, 4)}…${a.slice(-4)}`;
+const sendLabel = (index: number, sol: string, to: string) => `send ${sol} SOL from vault ${index} to ${short(to)}`;
+const closeLabel = (index: number, to: string) => `close vault ${index} to ${short(to)}`;
+
+/** The SDK client for `seed`, with this site's ledger. */
+async function connectVaults(seed: Uint8Array): Promise<VaultClient> {
+  // Under the SDK ledger's own lock: another tab may be writing a record.
+  await navigator.locks.request(LEDGER_KEY, () => {
+    const old = localStorage.getItem(LEDGER_KEY);
+    const migrated = old && migrateLedger(old);
+    if (migrated && migrated !== old) localStorage.setItem(LEDGER_KEY, migrated);
+  });
+  return createVaultClient({ seed, ledger: localStorageLedger(LEDGER_KEY), ...NETWORK });
+}
 
 export function VaultApp() {
   const [phase, setPhase] = useState<Phase>("loading");
-  const [seed, setSeed] = useState<Uint8Array | null>(null);
+  const [vaults, setVaults] = useState<VaultClient | null>(null);
   const [wallet, setWallet] = useState<{ wallet: Wallet; account: WalletAccount } | null>(null);
-  const [vaults, setVaults] = useState<chain.Vault[]>([]);
+  const [openVaults, setOpenVaults] = useState<Vault[]>([]);
   const [fresh, setFresh] = useState(0);
   const [logs, setLogs] = useState<Log[]>([]);
   const [busy, setBusy] = useState(false);
   const [scanError, setScanError] = useState("");
 
   useEffect(() => {
-    chain.loadWasm().then(() => setPhase(store.hasSeed() ? "locked" : "setup"));
+    loadSigner().then(() => setPhase(store.hasSeed() ? "locked" : "setup"));
   }, []);
 
-  const refresh = useCallback(async (s: Uint8Array) => {
+  const refresh = useCallback(async (v: VaultClient) => {
     try {
-      // An index whose key committed to a request but never landed is skipped.
-      const r = await chain.scan(s, (i) => store.reserved(chain.vaultAddress(s, i)) !== undefined);
-      setVaults(r.open);
-      setFresh(r.fresh);
+      const r = await v.scan();
+      setOpenVaults(r.open);
+      setFresh(r.next);
       setScanError("");
     } catch (e) {
       setScanError(`Could not load vaults: ${(e as Error).message}`);
@@ -52,78 +69,49 @@ export function VaultApp() {
   }, []);
 
   useEffect(() => {
-    if (seed) refresh(seed);
-  }, [seed, refresh]);
+    if (vaults) refresh(vaults);
+  }, [vaults, refresh]);
 
-  const run = async (label: string, fn: () => Promise<chain.Sent | void>) => {
+  const run = async (label: string, fn: () => Promise<Sent>) => {
     setBusy(true);
     try {
       const sent = await fn();
-      setLogs((l) => [{ label, sent: sent || undefined, at: new Date() }, ...l]);
+      setLogs((l) => [{ label, sent, at: new Date() }, ...l]);
     } catch (e) {
       setLogs((l) => [{ label, error: (e as Error).message, at: new Date() }, ...l]);
     } finally {
       setBusy(false);
-      if (seed) refresh(seed);
+      if (vaults) refresh(vaults);
     }
   };
 
   const payer = () => {
     if (!wallet) throw new Error("connect a wallet to pay fees");
-    return address(wallet.account.address);
+    return walletPayer(wallet.wallet, wallet.account);
   };
 
   const open = (sol: string) =>
-    run(`open vault ${fresh} with ${sol} SOL`, async () => {
-      const lamports = toLamports(sol);
-      const p = payer();
-      const ixs = [chain.openIx(seed!, fresh, p)];
-      if (lamports > 0n) ixs.push(chain.transferIx(p, chain.vaultAddress(seed!, fresh), lamports));
-      return chain.send(wallet!.wallet, wallet!.account, chain.OPEN_CU, ixs);
-    });
+    run(`open vault ${fresh} with ${sol} SOL`, async () => vaults!.open({ index: fresh, payer: payer(), lamports: toLamports(sol) }));
 
-  /**
-   * Check a spend fully, then commit the key to it (ledger and chain
-   * history must agree), then sign and send. Nothing is recorded or signed
-   * for a request the program would reject, since a failed transaction
-   * still makes its signature public.
-   */
-  const spend = (v: chain.Vault, s: Spend) =>
-    run(s.op === "split" ? `send ${s.amount} SOL from vault ${v.index} to ${short(s.to)}` : `close vault ${v.index} to ${short(s.to)}`, async () => {
-      const p = payer();
-      const to = address(s.to);
-      const refundAddr = s.op === "split" ? chain.vaultAddress(seed!, s.refund) : null;
-      const amount = s.op === "split" ? toLamports(s.amount) : v.lamports;
-      if (amount <= 0n) throw new Error("amount must be more than 0");
-      if (amount > v.lamports) throw new Error(`vault ${v.index} holds ${fmt(v.lamports)} SOL`);
-      if (to === v.address || to === refundAddr) throw new Error("recipient cannot be the vault or its refund vault");
-      const { value: toAcct } = await chain.rpc.getAccountInfo(to, { encoding: "base64" }).send();
-      if (toAcct?.executable) throw new Error(`${short(to)} is a program; SOL sent there is lost`);
-      const minNew = await chain.newAccountRent();
-      if (!toAcct && amount < minNew) throw new Error(`${short(to)} is a new account and needs at least ${fmt(minNew)} SOL`);
+  const send = (v: Vault, sol: string, to: Address) =>
+    run(sendLabel(v.index, sol, to), async () => vaults!.send({ index: v.index, to: address(to), lamports: toLamports(sol), payer: payer() }));
+  const withdraw = (v: Vault, to: Address) =>
+    run(closeLabel(v.index, to), async () => vaults!.withdraw({ index: v.index, to: address(to), payer: payer() }));
+  const retry = (v: Vault, r: SpendRecord) =>
+    run(r.op === "split" ? sendLabel(v.index, fmt(BigInt(r.lamports)), r.to) : closeLabel(v.index, r.to), async () =>
+      vaults!.retry({ index: v.index, payer: payer() }),
+    );
 
-      const message = JSON.stringify(s);
-      const prior = store.reserved(v.address);
-      if (prior !== undefined && prior !== message) throw new Error("this vault's key already signed a different request");
-      const digest = chain.requestDigest(v.address, s.op === "close", amount, to, refundAddr);
-      if ((await chain.signedOnChain(seed!, v.index)).some((d) => d !== digest)) {
-        throw new Error("this vault's key signed a different request on-chain; refusing so it cannot be forged");
-      }
-      store.reserve(v.address, message);
-
-      if (s.op === "close") return chain.send(wallet!.wallet, wallet!.account, chain.SPEND_CU, [chain.closeIx(seed!, v.index, to)]);
-      // Open the refund vault in its own tx so the spend fits in 1232 bytes.
-      if (!vaults.some((x) => x.address === refundAddr)) {
-        await chain.send(wallet!.wallet, wallet!.account, chain.OPEN_CU, [chain.openIx(seed!, s.refund, p)]);
-      }
-      return chain.send(wallet!.wallet, wallet!.account, chain.SPEND_CU, [chain.splitIx(seed!, v.index, amount, to, s.refund)]);
-    });
+  const unlock = async (seed: Uint8Array) => {
+    setVaults(await connectVaults(seed));
+    setPhase("ready");
+  };
 
   if (phase === "loading") return <div className="card center-card shimmer">Loading signer…</div>;
-  if (phase === "setup") return <Setup onDone={(s) => (setSeed(s), setPhase("ready"))} />;
-  if (phase === "locked") return <Unlock onDone={(s) => (setSeed(s), setPhase("ready"))} onReset={() => (store.forgetSeed(), setPhase("setup"))} />;
+  if (phase === "setup") return <Setup onDone={unlock} />;
+  if (phase === "locked") return <Unlock onDone={unlock} onReset={() => (store.forgetSeed(), setPhase("setup"))} />;
 
-  const total = vaults.reduce((a, v) => a + v.lamports, 0n);
+  const total = openVaults.reduce((a, v) => a + v.lamports, 0n);
   return (
     <div className="dash">
       <NavWallet wallet={wallet} onConnect={setWallet} />
@@ -136,9 +124,9 @@ export function VaultApp() {
             </div>
           </div>
           <div className="summary-meta">
-            <span className="pill">{vaults.length} open</span>
+            <span className="pill">{openVaults.length} open</span>
             <span className="pill">next key #{fresh}</span>
-            <button className="btn ghost sm" onClick={() => (setSeed(null), setPhase("locked"))}>
+            <button className="btn ghost sm" onClick={() => (setVaults(null), setPhase("locked"))}>
               Lock
             </button>
           </div>
@@ -146,8 +134,16 @@ export function VaultApp() {
         {!wallet && <FeePayerHint />}
         {scanError && <p className="err card">{scanError}</p>}
         <div className="vault-grid">
-          {vaults.map((v) => (
-            <VaultCard key={v.address} vault={v} fresh={fresh} payer={wallet?.account.address} busy={busy} onSpend={(s) => spend(v, s)} />
+          {openVaults.map((v) => (
+            <VaultCard
+              key={v.address}
+              vault={v}
+              payer={wallet?.account.address}
+              busy={busy}
+              onSend={(sol, to) => send(v, sol, to)}
+              onWithdraw={(to) => withdraw(v, to)}
+              onRetry={(r) => retry(v, r)}
+            />
           ))}
           <OpenCard index={fresh} busy={busy} connected={!!wallet} onOpen={open} />
         </div>
@@ -155,7 +151,7 @@ export function VaultApp() {
       <aside className="card activity">
         <div className="row between">
           <h3>Activity</h3>
-          <span className="eyebrow">{chain.CLUSTER}</span>
+          <span className="eyebrow">{CLUSTER}</span>
         </div>
         {logs.length === 0 && <p className="muted small">Transactions appear here with compute units and time to confirm.</p>}
         <ul className="log">
@@ -170,7 +166,7 @@ export function VaultApp() {
                 <p className="err small">{l.error}</p>
               ) : l.sent ? (
                 <div className="log-meta mono small">
-                  <a href={chain.explorer(l.sent.signature)} target="_blank" rel="noreferrer">
+                  <a href={explorer(l.sent.signature)} target="_blank" rel="noreferrer">
                     {short(l.sent.signature)} ↗
                   </a>
                   <span>{l.sent.computeUnits?.toString() ?? "?"} CU</span>
@@ -185,21 +181,21 @@ export function VaultApp() {
   );
 }
 
-function Setup({ onDone }: { onDone: (seed: Uint8Array) => void }) {
+function Setup({ onDone }: { onDone: (seed: Uint8Array) => Promise<void> }) {
   const [mode, setMode] = useState<"new" | "import">("new");
-  const [seed] = useState(store.newSeed);
+  const [seed] = useState(newSeed);
   const [backup, setBackup] = useState("");
   const [saved, setSaved] = useState(false);
   const [pass, setPass] = useState("");
   const [error, setError] = useState("");
-  const [words] = useState(() => chain.seedToWords(seed));
+  const [words] = useState(() => seedToWords(seed));
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      const s = mode === "new" ? seed : chain.parseBackup(backup);
+      const s = mode === "new" ? seed : parseBackup(backup);
       await store.saveSeed(s, pass);
-      onDone(s);
+      await onDone(s);
     } catch (err) {
       setError((err as Error).message);
     }
@@ -267,7 +263,7 @@ function Setup({ onDone }: { onDone: (seed: Uint8Array) => void }) {
   );
 }
 
-function Unlock({ onDone, onReset }: { onDone: (seed: Uint8Array) => void; onReset: () => void }) {
+function Unlock({ onDone, onReset }: { onDone: (seed: Uint8Array) => Promise<void>; onReset: () => void }) {
   const [pass, setPass] = useState("");
   const [error, setError] = useState("");
   return (
@@ -276,7 +272,7 @@ function Unlock({ onDone, onReset }: { onDone: (seed: Uint8Array) => void; onRes
       onSubmit={async (e) => {
         e.preventDefault();
         try {
-          onDone(await store.unlockSeed(pass));
+          await onDone(await store.unlockSeed(pass));
         } catch (err) {
           setError((err as Error).message);
         }
@@ -354,7 +350,7 @@ function FeePayerHint() {
     <div className="card hint">
       <span className="eyebrow">Fee payer</span>
       <p className="small">
-        Connect a Solana wallet (Phantom, Solflare, Backpack) set to <b>{chain.CLUSTER}</b> to pay network fees: 0.000005 SOL per transaction. It
+        Connect a Solana wallet (Phantom, Solflare, Backpack) set to <b>{CLUSTER}</b> to pay network fees: 0.000005 SOL per transaction. It
         never controls vault funds.
       </p>
     </div>
@@ -389,11 +385,20 @@ function OpenCard({ index, busy, connected, onOpen }: { index: number; busy: boo
   );
 }
 
-function VaultCard({ vault, fresh, payer, busy, onSpend }: { vault: chain.Vault; fresh: number; payer?: string; busy: boolean; onSpend: (s: Spend) => void }) {
+type VaultCardProps = {
+  vault: Vault;
+  payer?: string;
+  busy: boolean;
+  onSend: (sol: string, to: Address) => void;
+  onWithdraw: (to: Address) => void;
+  onRetry: (pending: SpendRecord) => void;
+};
+
+function VaultCard({ vault, payer, busy, onSend, onWithdraw, onRetry }: VaultCardProps) {
   const [mode, setMode] = useState<"send" | "all">("send");
   const [amount, setAmount] = useState("");
   const [to, setTo] = useState("");
-  const pending = store.reserved(vault.address);
+  const { pending } = vault;
   const target = (to || payer || "") as Address;
   return (
     <div className="card vault-card">
@@ -409,7 +414,7 @@ function VaultCard({ vault, fresh, payer, busy, onSpend }: { vault: chain.Vault;
       {pending ? (
         <div className="stack">
           <p className="warn small">Signed but not confirmed. Only the same request can be sent again.</p>
-          <button className="btn primary wide" disabled={busy || !payer} onClick={() => onSpend(JSON.parse(pending))}>
+          <button className="btn primary wide" disabled={busy || !payer} onClick={() => onRetry(pending)}>
             Retry
           </button>
         </div>
@@ -418,7 +423,8 @@ function VaultCard({ vault, fresh, payer, busy, onSpend }: { vault: chain.Vault;
           className="stack"
           onSubmit={(e) => {
             e.preventDefault();
-            onSpend(mode === "send" ? { op: "split", amount, to: target, refund: fresh } : { op: "close", to: target });
+            if (mode === "send") onSend(amount, target);
+            else onWithdraw(target);
           }}
         >
           <div className="tabs sm" role="tablist">

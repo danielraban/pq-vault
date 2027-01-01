@@ -10,4 +10,5 @@ node_modules/
 web/next-env.d.ts
 *.tsbuildinfo
 web/out/
+sdk/dist/
 web/test-results/

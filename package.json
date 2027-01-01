@@ -1,0 +1,8 @@
+{
+  "name": "pq-vault-workspace",
+  "private": true,
+  "workspaces": [
+    "sdk",
+    "web"
+  ]
+}
