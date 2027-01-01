@@ -24,6 +24,28 @@ security limits and the mainnet checklist.
 | `sdk/` | TypeScript SDK for browsers and Node, [`@pq-vault/sdk`](sdk/README.md) (not on npm yet) |
 | `web/` | Next.js static app for vault.daniel.london |
 
+## TypeScript SDK
+
+[`@pq-vault/sdk`](sdk/README.md) opens, sends from and withdraws vaults in browsers and Node 20.18 or later.
+The website runs on it. It is not on npm yet; until the beta is published, build it from this repository.
+
+```ts
+import { createVaultClient } from "@pq-vault/sdk";
+import { fileLedger, keypairPayer } from "@pq-vault/sdk/node";
+
+const payer = await keypairPayer(keypairBytes); // pays fees and deposits
+const vaults = await createVaultClient({ seed, ledger: fileLedger("./ledger") });
+
+const { next: index } = await vaults.scan();
+await vaults.open({ index, payer, lamports: 20_000_000n });
+const { change } = await vaults.send({ index, to, lamports: 5_000_000n, payer });
+await vaults.withdraw({ index: change, to, payer });
+```
+
+A vault key may sign one request, ever. The client enforces this with the ledger, so keep the ledger as
+carefully as the seed. The [SDK README](sdk/README.md) has the browser setup, the API, the error codes and
+how to write your own ledger. The same text is at https://vault.daniel.london/sdk.
+
 ## Build and test
 
 ```sh
@@ -53,6 +75,11 @@ export PQ_VAULT_PAYER=path/to/devnet-keypair.json
 ./target/release/pq-vault status
 ./target/release/pq-vault close 1 <ADDRESS>
 ```
+
+`split` empties the vault and moves the rest to a new one. If it fails partway, run the same `split` again:
+its new vault stays reserved until then, and the CLI refuses to open or spend it. The CLI keeps its ledger in
+`~/.pq-vault` and stops if it cannot read it. The CLI, the website and the SDK do not share a ledger, so do not
+spend from one seed with more than one of them.
 
 ## License
 

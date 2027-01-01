@@ -23,16 +23,12 @@ export default function Attack() {
   }, []);
 
   return (
-    <section className="attack-sec">
+    <section className="sec">
       <div className="wrap">
         <div className="sec-head">
-          <div>
-            <span className="eyebrow">Break it yourself</span>
-            <h1 className="roadmap-title">Try to crack it</h1>
-          </div>
+          <h1>Security demos</h1>
           <p className="lead">
-            Everything here runs in your browser, in a worker, on the real scheme. The forgery is checked by the same verifier the
-            on-chain program uses. Nothing is faked.
+            Attack the real signature scheme in your browser. The on-chain program uses the same verifier that checks the forgery below.
           </p>
         </div>
         {loadError && <p className="err card">{loadError}</p>}
@@ -101,11 +97,10 @@ function Forgery({ ready }: { ready: boolean }) {
   const sigHex = state?.sig ? Array.from(state.sig.slice(0, 24), (x) => x.toString(16).padStart(2, "0")).join("") : "";
   return (
     <div className="card attack-card">
-      <span className="eyebrow">Attack 1 · key reuse</span>
-      <h2>Forge a signature</h2>
+      <h2>Forge a signature from a reused key</h2>
       <p className="muted small">
-        A careless user signs with one Winternitz key several times. From those signatures, forge a signature for a message the key{" "}
-        <b>never signed</b> — then watch the genuine verifier accept it.
+        Suppose one Winternitz key signs several times. Those signatures are enough to forge one for a message the key{" "}
+        <b>never signed</b>, and the verifier accepts it.
       </p>
       <label className="reuse">
         <span className="eyebrow">Times the key was reused: {reuses}</span>
@@ -116,7 +111,7 @@ function Forgery({ ready }: { ready: boolean }) {
       )}
       {reuses === 2 ? (
         <p className="warn small">
-          Two signatures ≈ 3 × 10¹³ hashes — GPU-hours, not a browser demo. A real attacker can do it. Drag to 3 or more to run it live.
+          With two signatures this takes about 3 × 10¹³ hashes: GPU-hours for a real attacker, too slow for a browser. Choose 3 or more to run it here.
         </p>
       ) : running ? (
         <button className="btn wide" onClick={stop}>
@@ -136,12 +131,12 @@ function Forgery({ ready }: { ready: boolean }) {
           </div>
           <div className="row between">
             <span>rate</span>
-            <span>{rate ? `${(rate / 1e6).toFixed(2)}M/s` : "—"}</span>
+            <span>{rate ? `${(rate / 1e6).toFixed(2)}M/s` : "n/a"}</span>
           </div>
           {state.done &&
             (state.verified ? (
               <div className="verdict ok">
-                ✓ Forged in {fmt(state.tried)} salts ({state.ms} ms). <b>Accepted by the real verifier.</b>
+                Forged in {fmt(state.tried)} salts ({state.ms} ms). <b>Accepted by the real verifier.</b>
                 <code className="forged">{sigHex}…</code>
               </div>
             ) : (
@@ -149,8 +144,9 @@ function Forgery({ ready }: { ready: boolean }) {
             ))}
         </div>
       )}
-      <p className="muted small foot-note">
-        The vault stops this with one-time keys: tombstones, a signing ledger, and chain history. <a href="/writeup">How →</a>
+      <p className="muted small">
+        Vaults prevent this: each key signs once, enforced by the program, a signing ledger and a chain history check.{" "}
+        <a href="/writeup#6-key-management">Read how</a>.
       </p>
     </div>
   );
@@ -192,11 +188,10 @@ function BruteForce({ ready }: { ready: boolean }) {
   };
 
   const rate = state && state.ms > 0 ? (state.tried / state.ms) * 1000 : 0;
-  const years = (exp: number) => (rate ? sci(2 ** exp / rate / 3.15e7) : "—");
+  const years = (exp: number) => (rate ? sci(2 ** exp / rate / 3.15e7) : "n/a");
   return (
     <div className="card attack-card">
-      <span className="eyebrow">Attack 2 · brute force</span>
-      <h2>Invert the hash</h2>
+      <h2>Brute-force the hash</h2>
       <p className="muted small">
         Find a preimage of a Keccak-256 truncated to a few bits, measure your machine&apos;s rate, then extrapolate to the real
         184-bit chain element and to a quantum computer&apos;s square-root speedup.
@@ -226,11 +221,11 @@ function BruteForce({ ready }: { ready: boolean }) {
           </div>
           <div className="row between">
             <span>rate</span>
-            <span>{rate ? `${(rate / 1e6).toFixed(2)}M/s` : "—"}</span>
+            <span>{rate ? `${(rate / 1e6).toFixed(2)}M/s` : "n/a"}</span>
           </div>
           {state.done && (
             <>
-              <div className="verdict ok">✓ Preimage found in {fmt(state.tried)} hashes ({state.ms} ms).</div>
+              <div className="verdict ok">Preimage found in {fmt(state.tried)} hashes ({state.ms} ms).</div>
               <table className="extrap">
                 <tbody>
                   <tr>
@@ -257,19 +252,18 @@ function BruteForce({ ready }: { ready: boolean }) {
 
 function Ed25519() {
   return (
-    <div className="card ed25519">
-      <span className="eyebrow">Attack 3 · the real threat</span>
-      <h2>Why Solana is exposed</h2>
+    <div>
+      <h2>Why Solana accounts are exposed</h2>
       <div className="ed-grid">
         <p className="muted">
           A Solana address <b>is</b> an Ed25519 public key. Bitcoin and Ethereum hash the key and reveal it only when you spend;
           Solana shows it from the first lamport. Shor&apos;s algorithm on a large quantum computer recovers the private key from that
-          public key in polynomial time — so every funded account is readable the day the machine exists.
+          public key in polynomial time, so every funded account would be at risk.
         </p>
         <p className="muted">
-          There is nothing to run here: Shor needs a fault-tolerant quantum computer, not a browser. The two demos above are the
-          point — a hash-based signature reduces to inverting Keccak, and inverting Keccak is the &quot;heat death&quot; column, even
-          with Grover. That is the whole reason the vault exists.
+          That attack needs a fault-tolerant quantum computer, so there is no demo of it here. Forging a hash-based signature from a key
+          used once means inverting Keccak-256 instead. The brute-force demo above estimates how long that takes, with and without
+          Grover&apos;s quantum speedup.
         </p>
       </div>
     </div>
